@@ -1467,6 +1467,7 @@
             const hasOHU   = (data.has_ohu   === true) && hasRegularSeats(branches, 'OHU');
             const hasState = (data.has_state === true) && hasRegularSeats(branches, 'STATE');
             const hasEWS   = data.has_ews   === true;
+            const hasMI    = data.has_mi    === true;
             const hasTFWS  = data.has_tfws  === true;
             const aiCount  = data.ai_branches || 0;
             const hasAI    = data.has_ai === true && aiCount > 0;
@@ -1474,7 +1475,12 @@
             setQuotaPill('badgeHU',    hasHU,    'HU Seats: Available',       'HU Seats: Not Available');
             setQuotaPill('badgeOHU',   hasOHU,   'OHU Seats: Available',      'OHU Seats: Not Available');
             setQuotaPill('badgeState', hasState, 'State Level: Available',    'State Level: Not Available');
-            setQuotaPill('badgeEWS',   hasEWS,   'EWS: Available ✓',          'EWS: Not Found');
+            // Minority institutes have MI where other institutes have EWS.
+            if (hasMI) {
+                setQuotaPill('badgeEWS', hasMI, 'MI: Available ✓', 'MI: Not Found');
+            } else {
+                setQuotaPill('badgeEWS', hasEWS, 'EWS: Available ✓', 'EWS: Not Found');
+            }
             setQuotaPill('badgeTFWS',  hasTFWS,  'TFWS: Available ✓',         'TFWS: Not Found');
             setAiPill(hasAI, aiCount);
 
@@ -1586,6 +1592,7 @@
             if (!currentCollegeData) return;
             const container = document.getElementById('bookContainer');
             const data = currentCollegeData;
+            configureCategoryColumns(data);
             const branches = data.branches || {};
             const meta = data.web_meta || {};
 
@@ -1673,13 +1680,42 @@
             `;
         }
 
-        const CAT_COLS = ["OPEN","SC","ST","VJ-DT","NT-1 (B)","NT-2 (C)","NT-3 (D)","OBC","SEBC","EWS","TFWS","AI (JEE)"];
-        const EWS_COLS = new Set(["EWS","TFWS"]);
-        const SHARED_COLS = new Set(["EWS","TFWS","AI (JEE)"]);
+        // Category columns are dynamic: minority institutes show MI where
+        // other institutes show EWS (one shared "main" column either way).
+        const BASE_CAT_COLS = ["OPEN","SC","ST","VJ-DT","NT-1 (B)","NT-2 (C)","NT-3 (D)","OBC","SEBC","EWS","TFWS","AI (JEE)"];
+        let CAT_COLS = BASE_CAT_COLS.slice();
+        let MAIN_SHARED = "EWS";
+        let SHARED_COLS = new Set(["EWS","TFWS","AI (JEE)"]);
+
+        function configureCategoryColumns(data) {
+            const mi = !!(data && data.has_mi === true);
+            MAIN_SHARED = mi ? "MI" : "EWS";
+            CAT_COLS = BASE_CAT_COLS.map(c => c === "EWS" ? MAIN_SHARED : c);
+            SHARED_COLS = new Set([MAIN_SHARED, "TFWS", "AI (JEE)"]);
+        }
+
+        // Women-only institutes: only regular categories count (EWS/MI/TFWS/AI
+        // are filed under the Male bucket by the source sheet even there).
+        function isWomensCollege(branches) {
+            let hasF = false;
+            for (const b of Object.values(branches || {})) {
+                for (const g of ['M', 'F']) {
+                    for (const q of ['HU', 'OHU', 'STATE']) {
+                        const d = b[`${q}_${g}`] || {};
+                        if (REGULAR_CATS.some(c => d[c] && d[c] !== '-----')) {
+                            if (g === 'M') return false;
+                            hasF = true;
+                        }
+                    }
+                }
+            }
+            return hasF;
+        }
 
         function renderRankTable(title, branches, modeKey, iconClass) {
             if (!hasRegularSeats(branches, modeKey)) return '';
             const mk = `${modeKey}_M`, fk = `${modeKey}_F`;
+            const womens = isWomensCollege(branches);
             let rowsHtml = '';
             let rowIdx = 0;
 
@@ -1693,22 +1729,42 @@
                     continue;
                 }
                 const m = bData[mk] || {}, f = bData[fk] || {};
-                const hasM = CAT_COLS.some(c => m[c] && m[c] !== '-----');
-                const hasF = CAT_COLS.some(c => f[c] && f[c] !== '-----');
+                // Shared EWS/MI/TFWS/AI values may be stored in either gender
+                // bucket; show them on whichever row actually renders.
+                const mEff = { ...m }, fEff = { ...f };
+                for (const c of SHARED_COLS) {
+                    mEff[c] = m[c] || f[c];
+                    fEff[c] = f[c] || m[c];
+                }
+                let hasM = REGULAR_CATS.some(c => m[c] && m[c] !== '-----');
+                let hasF = REGULAR_CATS.some(c => f[c] && f[c] !== '-----');
+                const sharedAny = [...SHARED_COLS].some(c => mEff[c] && mEff[c] !== '-----');
+                if (womens) {
+                    hasM = false;
+                    hasF = hasF || sharedAny;
+                } else if (!hasM && !hasF && sharedAny) {
+                    hasM = true;
+                }
                 const pair = hasM && hasF;
                 const isNew = !!bData._is_new;
 
                 if (hasM) {
-                    rowsHtml += renderDataRow(bName, 'Male', m, rowIdx++, { rowspanShared: pair, isNew });
+                    rowsHtml += renderDataRow(bName, 'Male', mEff, rowIdx++, { rowspanShared: pair, isNew });
                 }
                 if (hasF) {
-                    rowsHtml += renderDataRow(hasM ? '' : bName, 'Female', f, rowIdx++, { skipShared: pair, isNew: !hasM && isNew });
+                    rowsHtml += renderDataRow(hasM ? '' : bName, 'Female', fEff, rowIdx++, { skipShared: pair, isNew: !hasM && isNew });
                 }
             }
 
             if (!rowsHtml) return '';
 
             const iconMap = { hu: 'fa-university', ohu: 'fa-globe', state: 'fa-flag' };
+            const headCells = CAT_COLS.map(c => {
+                if (c === 'TFWS') return `<th style="color:#c4b5fd">${c}</th>`;
+                if (c === 'AI (JEE)') return `<th style="color:#fcd34d">${c}</th>`;
+                if (c === MAIN_SHARED) return `<th style="color:#86efac">${c}</th>`;
+                return `<th>${c}</th>`;
+            }).join('');
 
             return `
                 <div class="table-section">
@@ -1724,12 +1780,7 @@
                                 <tr>
                                     <th>Branch (Intake)</th>
                                     <th>Gender</th>
-                                    <th>OPEN</th><th>SC</th><th>ST</th>
-                                    <th>VJ-DT</th><th>NT-1 (B)</th><th>NT-2 (C)</th>
-                                    <th>NT-3 (D)</th><th>OBC</th><th>SEBC</th>
-                                    <th style="color:#86efac">EWS</th>
-                                    <th style="color:#c4b5fd">TFWS</th>
-                                    <th style="color:#fcd34d">AI (JEE)</th>
+                                    ${headCells}
                                 </tr>
                             </thead>
                             <tbody>${rowsHtml}</tbody>
@@ -1754,7 +1805,7 @@
                 if (isBlank) return `<td class="cell-empty${sharedCls}"${rs}></td>`;
                 const val = data[c];
                 if (!val || val === '-----') return `<td class="cell-empty${sharedCls}"${rs}>—</td>`;
-                const extra = c === 'EWS' ? ' cell-ews'
+                const extra = c === MAIN_SHARED ? ' cell-ews'
                             : c === 'TFWS' ? ' cell-tfws'
                             : c === 'AI (JEE)' ? ' cell-ai' : ' cell-val';
                 if (typeof val === 'string' && val.includes('\n')) {

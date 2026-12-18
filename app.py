@@ -350,6 +350,7 @@ def api_scan_excel():
                 'has_state': bool(d.get('has_state')),
                 'has_ews': bool(d.get('has_ews')),
                 'has_tfws': bool(d.get('has_tfws')),
+                'has_mi': bool(d.get('has_mi')),
                 'has_ai': bool(d.get('has_ai')),
             })
 

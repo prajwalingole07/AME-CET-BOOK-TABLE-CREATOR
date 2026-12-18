@@ -455,6 +455,16 @@ def fetch_college_web_info(college_name):
     }
     return info
 
+def _branch_cat_value(bd, cat):
+    """First non-empty value for a category across every quota/gender bucket."""
+    for q in ('HU', 'OHU', 'STATE'):
+        for g in ('M', 'F'):
+            v = ((bd or {}).get(f"{q}_{g}") or {}).get(cat)
+            if v and str(v).strip() not in ('', '-----', 'None', 'nan'):
+                return v
+    return None
+
+
 def scan_colleges_from_excel(excel_path, ai_path=None):
     if not os.path.exists(excel_path):
         raise FileNotFoundError(f"File not found at path: {excel_path}")
@@ -493,6 +503,7 @@ def scan_colleges_from_excel(excel_path, ai_path=None):
                 "has_state": False,
                 "has_ews": False,
                 "has_tfws": False,
+                "has_mi": False,
                 "has_ai": norm_ai_code(c_code) in ai_matches or key in ai_matches,
                 "display": f"{c_code} - {c_name}" if c_code and c_name and c_code != c_name else (c_name or c_code)
             }
@@ -511,6 +522,7 @@ def scan_colleges_from_excel(excel_path, ai_path=None):
                 elif dest == "SPECIAL":
                     if "EWS" in cat_val: c_obj["has_ews"] = True
                     if "TFWS" in cat_val: c_obj["has_tfws"] = True
+                    if "MI" in cat_val: c_obj["has_mi"] = True
             
     colleges_list = []
     for k, v in colleges_dict.items():
@@ -525,6 +537,7 @@ def scan_colleges_from_excel(excel_path, ai_path=None):
             "has_state": v["has_state"],
             "has_ews": v["has_ews"],
             "has_tfws": v["has_tfws"],
+            "has_mi": v["has_mi"],
             "has_ai": v["has_ai"]
         })
         
@@ -554,17 +567,18 @@ def fast_precache_all(excel_path, ai_path=None, directory_path=None):
         if not c_code and not c_name: continue
         key = c_code if c_code else c_name
         if key not in college_quota_meta:
-            college_quota_meta[key] = {"has_hu": False, "has_ohu": False, "has_state": False, "has_ews": False, "has_tfws": False}
+            college_quota_meta[key] = {"has_hu": False, "has_ohu": False, "has_state": False, "has_ews": False, "has_tfws": False, "has_mi": False}
         m = college_quota_meta[key]
         route = classify_and_route(cat)
         if route:
-            _, _, dest = route
+            _, base, dest = route
             if dest == "HU": m["has_hu"] = True
             elif dest == "OHU": m["has_ohu"] = True
             elif dest == "STATE": m["has_state"] = True
             elif dest == "SPECIAL":
-                if "EWS" in cat: m["has_ews"] = True
-                if "TFWS" in cat: m["has_tfws"] = True
+                if base == "EWS" or "EWS" in cat: m["has_ews"] = True
+                if base == "TFWS" or "TFWS" in cat: m["has_tfws"] = True
+                if base == "MI" or cat == "MI": m["has_mi"] = True
 
     colleges_cache = {}
 
@@ -598,6 +612,7 @@ def fast_precache_all(excel_path, ai_path=None, directory_path=None):
                 "has_state": q_info.get("has_state", False),
                 "has_ews": q_info.get("has_ews", False),
                 "has_tfws": q_info.get("has_tfws", False),
+                "has_mi": q_info.get("has_mi", False),
                 "has_ai": False,
                 "ai_branches": 0,
                 "blank_warnings": [],
@@ -663,11 +678,15 @@ def fast_precache_all(excel_path, ai_path=None, directory_path=None):
         c_entry["has_state"] = check_quota_has_regular_data(branches, "STATE")
         
         warnings = []
+        shared_cat = "MI" if c_entry.get("has_mi") else "EWS"
         for b_name, b_data in branches.items():
-            ews_val = b_data["HU_M"].get("EWS") or b_data["HU_F"].get("EWS") or b_data["STATE_M"].get("EWS") or b_data["STATE_F"].get("EWS")
-            tfws_val = b_data["HU_M"].get("TFWS") or b_data["HU_F"].get("TFWS") or b_data["STATE_M"].get("TFWS") or b_data["STATE_F"].get("TFWS")
-            if not ews_val or ews_val == "-----":
-                warnings.append(f"EWS rank is blank for branch: {b_name}")
+            if c_entry.get("has_mi"):
+                shared_val = next((b_data[k].get("MI") for k in ("HU_M", "HU_F", "OHU_M", "OHU_F", "STATE_M", "STATE_F") if b_data.get(k, {}).get("MI")), None)
+            else:
+                shared_val = next((b_data[k].get("EWS") for k in ("HU_M", "HU_F", "OHU_M", "OHU_F", "STATE_M", "STATE_F") if b_data.get(k, {}).get("EWS")), None)
+            tfws_val = next((b_data[k].get("TFWS") for k in ("HU_M", "HU_F", "OHU_M", "OHU_F", "STATE_M", "STATE_F") if b_data.get(k, {}).get("TFWS")), None)
+            if not shared_val or shared_val == "-----":
+                warnings.append(f"{shared_cat} rank is blank for branch: {b_name}")
             if not tfws_val or tfws_val == "-----":
                 warnings.append(f"TFWS rank is blank for branch: {b_name}")
         c_entry["blank_warnings"] = warnings
@@ -718,13 +737,16 @@ def parse_college_data(excel_path, college_query, mode="ALL", ai_path=None, dire
     has_state = False
     has_ews = any("EWS" in c for c in college_df_cats)
     has_tfws = any("TFWS" in c for c in college_df_cats)
+    has_mi = any("MI" == c or "MINORITY" in c or re.search(r'^MI\b', c) for c in college_df_cats)
     for c in college_df_cats:
         r = classify_and_route(c)
         if r:
-            _, _, d = r
+            _, base, d = r
             if d == "HU": has_hu = True
             elif d == "OHU": has_ohu = True
             elif d == "STATE": has_state = True
+            elif d == "SPECIAL" and base == "MI":
+                has_mi = True
 
     branches = {}
     cur_branch = ""
@@ -818,6 +840,7 @@ def parse_college_data(excel_path, college_query, mode="ALL", ai_path=None, dire
         "has_state": has_state,
         "has_ews": has_ews,
         "has_tfws": has_tfws,
+        "has_mi": has_mi,
         "has_ai": ai_added > 0,
         "ai_branches": ai_added,
         "branches": branches,
@@ -940,7 +963,7 @@ def create_info_box(doc, name, web_meta=None):
         p.paragraph_format.space_before = Pt(0); p.paragraph_format.space_after = Pt(0)
     set_cell_shading(merged, "F2F2F2"); set_cell_border(merged)
 
-def create_rank_table(doc, title, branches, mode):
+def create_rank_table(doc, title, branches, mode, womens=False, mi=False):
     m_key, f_key = ("HU_M", "HU_F") if mode == "HU" else ("OHU_M", "OHU_F") if mode == "OHU" else ("STATE_M", "STATE_F")
     
     # Check if there is ANY regular data for this table
@@ -968,29 +991,49 @@ def create_rank_table(doc, title, branches, mode):
         else:
             make_run(p, val, bold=bold)
 
-    shared_cols = [2 + CAT_ORDER.index(c) for c in SHARED_COLS]
+    shared_pos = [CAT_ORDER.index(c) for c in SHARED_COLS]
+    shared_cols = [2 + p for p in shared_pos]
+    shared_keys = ["MI" if mi else "EWS", "TFWS", "AI (JEE)"]
+    header_cols = list(TABLE_COLS)
+    if mi:
+        header_cols[2 + CAT_ORDER.index("EWS")] = "MI"
     data_rows = []
     shared_pairs = []          # (male_data_row, female_data_row, [shared values])
     for b_name, b_data in branches.items():
         m_data, f_data = b_data[m_key], b_data[f_key]
-        has_m = any(m_data.get(c) for c in CAT_ORDER)
-        has_f = any(f_data.get(c) for c in CAT_ORDER)
-        
+        # Only regular categories tell us whether a gender really has a row.
+        # EWS / MI / TFWS / AI live in one shared bucket (usually the male one),
+        # so counting them would invent a "Male" row for a women's college.
+        has_m = any(m_data.get(c) for c in REGULAR_CATS)
+        has_f = any(f_data.get(c) for c in REGULAR_CATS)
+        shared_vals = [m_data.get(c) or f_data.get(c) or "-----" for c in shared_keys]
+        shared_any = any(v != "-----" for v in shared_vals)
+
+        if womens:
+            has_m = False
+            has_f = has_f or shared_any
+        elif not has_m and not has_f and shared_any:
+            has_m = True
+
         if has_m:
             row = [b_name, "Male"] + [m_data.get(c, "-----") for c in CAT_ORDER]
+            for pos, v in zip(shared_pos, shared_vals):
+                row[2 + pos] = v
             data_rows.append(row)
         if has_f:
             branch_label = "" if has_m else b_name
             row = [branch_label, "Female"] + [f_data.get(c, "-----") for c in CAT_ORDER]
             if has_m:
-                # EWS / TFWS / AI (JEE) are one value per branch -> shown once
+                # EWS / MI / TFWS / AI (JEE) are one value per branch -> shown once
                 # in the vertically merged cell created below.
-                shared_vals = []
                 for c in SHARED_COLS:
-                    v = m_data.get(c) or f_data.get(c) or "-----"
-                    shared_vals.append(v)
                     row[2 + CAT_ORDER.index(c)] = ""
                 shared_pairs.append((len(data_rows) - 1, len(data_rows), shared_vals))
+            else:
+                # Women's college / female-only branch: the shared value must
+                # sit on the Female row itself (there is no Male row to merge).
+                for pos, v in zip(shared_pos, shared_vals):
+                    row[2 + pos] = v
             data_rows.append(row)
             
     if not data_rows: return
@@ -1012,7 +1055,7 @@ def create_rank_table(doc, title, branches, mode):
                   f'<w:r><w:rPr><w:b/><w:sz w:val="22"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:eastAsia="Arial"/></w:rPr>'
                   f'<w:t>{title}</w:t></w:r></w:p>'))
 
-    for i, col in enumerate(TABLE_COLS):
+    for i, col in enumerate(header_cols):
         c = tbl.rows[0].cells[i]; c.text = ""
         p = c.paragraphs[0]; p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         p.paragraph_format.space_before = Pt(2); p.paragraph_format.space_after = Pt(2)
@@ -1074,35 +1117,41 @@ def _add_college_to_doc(doc, college_data, mode="ALL", logo_path=None):
     create_docx_header_logo(doc, logo_path)
     create_info_box(doc, name, web_meta)
 
+    # Women-only institutes have just Female rows (EWS/TFWS/AI sit in the
+    # shared snapshot bucket, not a real Male row).  Minority institutes use
+    # the MI column instead of EWS.
+    womens = _is_womens_college(college_data)
+    mi = _is_mi_college(college_data)
+
     if mode == "HU":
         if has_hu:
-            create_rank_table(doc, "Home University Cut-Off", branches, "HU")
+            create_rank_table(doc, "Home University Cut-Off", branches, "HU", womens=womens, mi=mi)
     elif mode == "OHU":
         if has_ohu:
-            create_rank_table(doc, "Other Than Home University Cut-Off", branches, "OHU")
+            create_rank_table(doc, "Other Than Home University Cut-Off", branches, "OHU", womens=womens, mi=mi)
     elif mode == "STATE":
         # A college without State quota gets header + info box only -
         # exactly what the UI shows (an empty-state notice), not ALL tables.
         if has_state:
-            create_rank_table(doc, "State Level Cut-Off", branches, "STATE")
+            create_rank_table(doc, "State Level Cut-Off", branches, "STATE", womens=womens, mi=mi)
     elif mode in ("HU_OHU", "4"):
         if has_hu:
-            create_rank_table(doc, "Home University Cut-Off", branches, "HU")
+            create_rank_table(doc, "Home University Cut-Off", branches, "HU", womens=womens, mi=mi)
         if has_ohu:
             if has_hu: add_page_break(doc); create_info_box(doc, name, web_meta)
-            create_rank_table(doc, "Other Than Home University Cut-Off", branches, "OHU")
+            create_rank_table(doc, "Other Than Home University Cut-Off", branches, "OHU", womens=womens, mi=mi)
     else:  # ALL
         rendered_count = 0
         if has_hu:
-            create_rank_table(doc, "Home University Cut-Off", branches, "HU")
+            create_rank_table(doc, "Home University Cut-Off", branches, "HU", womens=womens, mi=mi)
             rendered_count += 1
         if has_ohu:
             if rendered_count > 0: add_page_break(doc); create_info_box(doc, name, web_meta)
-            create_rank_table(doc, "Other Than Home University Cut-Off", branches, "OHU")
+            create_rank_table(doc, "Other Than Home University Cut-Off", branches, "OHU", womens=womens, mi=mi)
             rendered_count += 1
         if has_state:
             if rendered_count > 0: add_page_break(doc); create_info_box(doc, name, web_meta)
-            create_rank_table(doc, "State Level Cut-Off", branches, "STATE")
+            create_rank_table(doc, "State Level Cut-Off", branches, "STATE", womens=womens, mi=mi)
 
 
 def _safe_docx_name(name, fallback="College_Cutoff"):
@@ -1540,12 +1589,25 @@ def _canon_header(mi):
             [("MI" if mi else "EWS"), "TFWS", "AI (JEE)"])
 
 
+def _has_mi_data(cd):
+    """True when the college carries MI (minority) category data in any bucket."""
+    for bd in (cd.get('branches', {}) or {}).values():
+        for q in ('HU', 'OHU', 'STATE'):
+            for g in ('M', 'F'):
+                if _rank_val((bd.get(f"{q}_{g}") or {}).get('MI')):
+                    return True
+    return False
+
+
 def _is_mi_college(cd):
-    code = re.sub(r'\D', '', str(cd.get('college_code') or cd.get('code') or ''))
-    if code and int(code) in {int(c) for c in MI_CODES}:
+    # The Excel itself is the source of truth: only a college that actually
+    # carries MI (minority) rows/categories is a minority institute.  Hardcoded
+    # name/code guesses wrongly marked EWS colleges (e.g. MIT Academy) as MI.
+    if not cd:
+        return False
+    if cd.get('has_mi'):
         return True
-    name = (cd.get('full_name') or cd.get('college_name') or '').lower()
-    return any(m in name for m in MI_MARKERS)
+    return _has_mi_data(cd)
 
 
 def _strip_intake(label):
@@ -1619,17 +1681,36 @@ def _extract_college_from_block(trs):
 
 
 def _best_branch(label, branches):
-    best, bs = None, 0.0
+    lab = _tpl_norm_text(label)
+    best, bs, best_tie = None, 0.0, None
     for bname in branches:
+        nb = _tpl_norm_text(bname)
+        if nb and nb == lab:
+            return bname
         sc = _branch_sim(label, bname)
-        if sc > bs:
-            bs, best = sc, bname
+        if sc <= 0:
+            continue
+        # Token overlap including the generic words ("engineering", ...) and
+        # length closeness break ties such as "Food Engineering" vs
+        # "Food Technology", which both reduce to the same key otherwise.
+        a, b = lab.split(), nb.split()
+        tie = (len(set(a) & set(b)), -abs(len(b) - len(a)))
+        if sc > bs + 1e-9 or (abs(sc - bs) <= 1e-9 and
+                             (best_tie is None or tie > best_tie)):
+            bs, best, best_tie = sc, bname, tie
     return best if bs >= 0.4 else None
 
 
 def _shared_rank(bd, quota, gender, cat):
-    for q in (quota, 'STATE', 'HU', 'OHU'):
-        v = _rank_val((bd.get(f"{q}_{gender}") or {}).get(cat))
+    # EWS / MI / TFWS / AI are one value per branch, not per gender, and the
+    # source sheet stores them under a single gender bucket (usually Male).  So
+    # look in the wanted gender first, then the other one - but ONLY inside the
+    # requested quota table (never leak STATE ranks into HU/OHU tables).
+    if not bd:
+        return None
+    other = 'F' if gender == 'M' else 'M'
+    for g in (gender, other):
+        v = _rank_val((bd.get(f"{quota}_{g}") or {}).get(cat))
         if v:
             return v
     return None
@@ -1663,8 +1744,7 @@ def _fill_block_row(tcs, off, g, bd, cur_q, shared_cat, mi, blank=False):
             _set_tc_text(tcs[n_off], '')
         else:
             if bd and n_off == off + 11:
-                v = (_shared_rank(bd, cur_q, g, shared_cat) or
-                     _shared_rank(bd, cur_q, g, 'EWS' if mi else 'MI'))
+                v = _shared_rank(bd, cur_q, g, shared_cat)
             else:
                 v = _shared_rank(bd, cur_q, g, cat) if bd else None
             _set_tc_text(tcs[n_off], v or MISSING)
@@ -1687,140 +1767,407 @@ def _branch_has_quota_data(bd, q):
     return False
 
 
-def _update_block(block, cd, mi):
-    """Replace the header + rank cells of one college block (in place), and
-    append rows for any new branches present in current Excel data."""
-    branches = cd.get('branches', {}) or {}
-    canon = _canon_header(mi)
-    shared_cat = 'MI' if mi else 'EWS'
-    info = " ".join(_tc_text(tc) for tr in block for tc in tr.findall(qn('w:tc')))
-    cur_q = _quota_from_template(info)
-    cur_q = cur_q[0] if isinstance(cur_q, list) else cur_q
+def _effective_quotas(cd, mode='ALL'):
+    """Quota sections that the app UI will actually render for this college."""
+    branches = (cd or {}).get('branches', {}) or {}
+    out = []
+    for q, flag in (('HU', 'has_hu'), ('OHU', 'has_ohu'), ('STATE', 'has_state')):
+        if (cd or {}).get(flag) and check_quota_has_regular_data(branches, q):
+            out.append(q)
+    m = str(mode or 'ALL').upper()
+    if m in ('HU', 'OHU', 'STATE'):
+        out = [q for q in out if q == m]
+    elif m in ('HU_OHU', '4'):
+        out = [q for q in out if q in ('HU', 'OHU')]
+    return out
 
-    cur_branch = None
-    cur_branch_is_u = False
-    seen_header = False
-    header_tr = None
-    hdr_off = 0
-    cells = rows = 0
-    matched_branches = set()
-    sec_info = {}
-    for tr in block:
+
+def _branch_row_genders(bd, q, womens, mi):
+    """Which gender rows the UI renders for a branch in one quota table.
+
+    Mirrors create_rank_table / the on-screen renderer: regular categories
+    decide whether a gender really has a row; EWS/MI/TFWS/AI are shared
+    one-per-branch values (stored in whichever gender bucket the source sheet
+    used).  A branch with only shared values renders a single Male row, except
+    at women-only institutes where it renders a Female row.
+    """
+    if not bd:
+        return ''
+    m = bd.get(f"{q}_M") or {}
+    f = bd.get(f"{q}_F") or {}
+    has_m = any(_rank_val(m.get(c)) for c in REGULAR_CATS)
+    has_f = any(_rank_val(f.get(c)) for c in REGULAR_CATS)
+    shared_keys = (('MI' if mi else 'EWS'), 'TFWS', 'AI (JEE)')
+    shared_any = any(_shared_rank(bd, q, 'M', c) for c in shared_keys)
+    if womens:
+        has_m = False
+        has_f = has_f or shared_any
+    elif not has_m and not has_f and shared_any:
+        has_m = True
+    return ('M' if has_m else '') + ('F' if has_f else '')
+
+
+def _header_offset(tcs, texts):
+    for i in range(len(tcs) - 1):
+        if (texts[i].strip().lower().startswith('branch') and
+                'gender' in texts[i + 1].strip().lower()):
+            return i
+    return None
+
+
+def _ensure_shared_header(header_tr, off, mi):
+    """Fix only the shared EWS/MI header cell when it disagrees with the data."""
+    desired = 'MI' if mi else 'EWS'
+    for tc in header_tr.findall(qn('w:tc')):
+        cur = _tc_text(tc).strip().upper()
+        if cur in ('EWS', 'MI') and cur != desired:
+            _set_tc_text(tc, desired)
+
+
+def _quota_from_divider(text):
+    low = str(text or '').strip().lower()
+    if 'other' in low:
+        return 'OHU'
+    if 'home university' in low:
+        return 'HU'
+    if 'state' in low:
+        return 'STATE'
+    return None
+
+
+def _parse_block_layout(block):
+    """Split a template college block into info rows + quota sections.
+
+    Each section keeps its original divider/header/data row elements and row
+    order so the template formatting is never rebuilt unnecessarily.
+    """
+    prefix, sections, tail = [], [], []
+    hdr_off = None
+    cur = None
+    started = False
+
+    for tr in list(block):
         tcs = tr.findall(qn('w:tc'))
         if not tcs:
+            if not started:
+                prefix.append(tr)
+            else:
+                tail.append(tr)
             continue
         texts = [_tc_text(tc) for tc in tcs]
 
-        hi = None
-        for i in range(len(tcs) - 1):
-            if (texts[i].strip().lower().startswith('branch') and
-                    'gender' in texts[i + 1].strip().lower()):
-                hi = i
-                break
+        hi = _header_offset(tcs, texts)
         if hi is not None:
-            hdr_off = hi
-            for k, tc in enumerate(tcs):
-                ci = k - hi
-                if 0 <= ci < len(canon) and not _is_hmerge_cont(tc):
-                    _set_tc_text(tc, canon[ci])
-            seen_header = True
-            header_tr = tr
-            continue
-        if not seen_header:
-            continue                       # skip the info-box rows
-
-        off = hdr_off
-        low = " ".join(t.strip().lower() for t in texts)
-        is_div = len(tcs) <= off + 3
-        if is_div and ('home university' in low or 'state' in low):
-            if 'other' in low:
-                cur_q = 'OHU'
-            elif 'home university' in low:
-                cur_q = 'HU'
-            else:
-                cur_q = 'STATE'
-            nxt = tr.getnext()
-            if header_tr is not None and nxt is not None:
-                nt = _row_texts(nxt)
-                if (nt and not nt[0].strip().lower().startswith('branch')
-                        and len(nxt.findall(qn('w:tc'))) >= off + 13):
-                    tr.addnext(copy.deepcopy(header_tr))   # repeat full header
+            if hdr_off is None:
+                hdr_off = hi
+            if cur is None:
+                cur = {'divider': None, 'q': None, 'header_rows': [],
+                       'data_rows': [], 'seq': []}
+                sections.append(cur)
+            cur['header_rows'].append(tr)
+            cur['seq'].append(('H', tr))
+            started = True
             continue
 
-        if len(tcs) < off + 3:
+        if len(tcs) == 1:
+            dq = _quota_from_divider(texts[0])
+            if dq is not None:
+                cur = {'divider': tr, 'q': dq, 'header_rows': [],
+                       'data_rows': [], 'seq': []}
+                sections.append(cur)
+                started = True
+                continue
+
+        if not started:
+            prefix.append(tr)
             continue
 
-        g1 = texts[off + 1].strip().lower()
-        if 'female' in g1:
-            g = 'F'
-        elif 'male' in g1:
-            g = 'M'
+        off = hdr_off if hdr_off is not None else 0
+        if hdr_off is not None and len(tcs) >= hdr_off + 14:
+            if cur is None:
+                cur = {'divider': None, 'q': None, 'header_rows': [],
+                       'data_rows': [], 'seq': []}
+                sections.append(cur)
+            cur['data_rows'].append(tr)
+            cur['seq'].append(('D', tr))
         else:
-            g = 'M' if texts[off].strip() else 'F'
-        if texts[off].strip():
-            raw_branch_txt = texts[off].strip()
-            cur_branch_is_u = bool(re.search(r'\(\s*u\s*\)', raw_branch_txt, re.I))
-            cur_branch = _strip_intake(raw_branch_txt)
-            no_num_label = re.sub(r'\s*\(\s*\d+\s*\)', '', raw_branch_txt).strip()
-            if no_num_label and no_num_label != raw_branch_txt:
-                _set_tc_text(tcs[off], no_num_label)
-        if cur_branch_is_u:
-            bname = None
-            bd = None
-        else:
-            bname = _best_branch(cur_branch, branches) if cur_branch else None
-            if bname:
-                matched_branches.add(bname)
-            bd = branches.get(bname) if bname else None
+            tail.append(tr)
 
-        srec = sec_info.setdefault(cur_q, {'last_tr': tr, 'proto_m': None, 'proto_f': None, 'off': off})
-        srec['last_tr'] = tr
-        if srec['proto_m'] is None and not _is_vmerge_cont(tcs[off]):
-            srec['proto_m'] = tr
-        elif g == 'F' and srec['proto_f'] is None and _is_vmerge_cont(tcs[off]):
-            srec['proto_f'] = tr
+    info = " ".join(_tc_text(tc) for tr in prefix
+                    for tc in tr.findall(qn('w:tc')))
+    default_qs = _quota_from_template(info)
+    if isinstance(default_qs, list):
+        default_q = default_qs[0] if default_qs else 'STATE'
+    else:
+        default_q = default_qs or 'STATE'
+    for sec in sections:
+        if sec['q'] is None:
+            sec['q'] = default_q
+    return prefix, sections, tail, hdr_off
 
-        cells += _fill_block_row(tcs, off, g, bd, cur_q, shared_cat, mi, blank=cur_branch_is_u)
-        rows += 1
 
-    # Add rows for any new branches from current Excel data missing in template
+def _update_block(block, cd, mi, hu_div=None, ohu_div=None, mode='ALL'):
+    """Update one college block while preserving the template table exactly.
+
+    Column headers, branch labels, serial numbers, info-box metadata, row
+    styling and split/merged cells are kept verbatim.  Only rank cells are
+    replaced, missing data branches are appended (cloned from that block's own
+    rows), and the block's quota sections are adapted to the same quota tables
+    the app UI shows (e.g. adding HU, or converting a stale HU+OHU block to the
+    actual State-only table).
+    """
+    branches = cd.get('branches', {}) or {}
+    shared_cat = 'MI' if mi else 'EWS'
     womens = _is_womens_college(cd)
-    new_branches = [b for b in branches if b not in matched_branches]
-    if new_branches and sec_info:
-        multi_sec = len(sec_info) > 1
-        for bname in new_branches:
-            bd = branches.get(bname)
-            added = False
-            for q, srec in sec_info.items():
-                if multi_sec and not _branch_has_quota_data(bd, q):
-                    continue
-                pm = srec['proto_m'] if srec['proto_m'] is not None else srec['proto_f']
-                if pm is None or srec['last_tr'].getparent() is None:
-                    continue
-                off = srec['off']
+    eff_qs = _effective_quotas(cd, mode)
+
+    prefix, sections, tail, hdr_off = _parse_block_layout(block)
+    if hdr_off is None:
+        return 0, 0, list(branches.keys())
+
+    if not eff_qs:
+        # This mode has no table for the college (the UI shows an empty
+        # notice): keep only the info box rows, drop every table section.
+        parent = block[0].getparent() if block else None
+        if parent is not None:
+            for sec in sections:
+                elems = ([sec['divider']] if sec['divider'] is not None else []) + \
+                        [el for _, el in sec['seq']]
+                for el in elems:
+                    if el.getparent() is parent:
+                        parent.remove(el)
+        return 0, 0, []
+
+    cur_qs = [s['q'] for s in sections]
+
+    # ---- adapt quota sections only when they differ from the UI tables ----
+    if eff_qs and eff_qs != cur_qs:
+        out_sections = []
+        by_q = {}
+        for s in sections:
+            by_q.setdefault(s['q'], []).append(s)
+        base = next((s for s in sections if s['q'] in eff_qs),
+                    sections[0] if sections else None)
+        for q in eff_qs:
+            if by_q.get(q):
+                src = by_q[q].pop(0)
+                out_sections.append({
+                    'q': q, 'divider': src['divider'],
+                    'header_rows': src['header_rows'],
+                    'data_rows': src['data_rows'],
+                    'seq': src['seq'], 'orig': True,
+                })
+            elif base is not None:
+                new_seq, new_headers, new_data = [], [], []
+                for kind, el in base['seq']:
+                    cl = copy.deepcopy(el)
+                    new_seq.append((kind, cl))
+                    if kind == 'H':
+                        new_headers.append(cl)
+                    else:
+                        new_data.append(cl)
+                out_sections.append({
+                    'q': q, 'divider': None,
+                    'header_rows': new_headers,
+                    'data_rows': new_data,
+                    'seq': new_seq, 'orig': False,
+                })
+
+        multi = len(out_sections) > 1
+        for sec in out_sections:
+            q = sec['q']
+            if not multi:
+                # Template convention: a single-section table (incl. State)
+                # has no divider heading row.
+                sec['final_divider'] = None
+                continue
+            orig_div = sec['divider'] if sec.get('orig') else None
+            if orig_div is not None:
+                sec['final_divider'] = orig_div
+                continue
+            if q == 'HU' and hu_div is not None:
+                sec['final_divider'] = copy.deepcopy(hu_div)
+            elif q == 'OHU' and ohu_div is not None:
+                sec['final_divider'] = copy.deepcopy(ohu_div)
+            elif q == 'STATE' and (ohu_div is not None or hu_div is not None):
+                d = copy.deepcopy(ohu_div if ohu_div is not None else hu_div)
+                dtcs = d.findall(qn('w:tc'))
+                if dtcs:
+                    _set_tc_text(dtcs[0], 'State Quota')
+                sec['final_divider'] = d
+            elif q == 'HU' and ohu_div is not None:
+                d = copy.deepcopy(ohu_div)
+                dtcs = d.findall(qn('w:tc'))
+                if dtcs:
+                    _set_tc_text(dtcs[0], 'Home University')
+                sec['final_divider'] = d
+            elif q == 'OHU' and hu_div is not None:
+                d = copy.deepcopy(hu_div)
+                dtcs = d.findall(qn('w:tc'))
+                if dtcs:
+                    _set_tc_text(dtcs[0], 'Other than Home University')
+                sec['final_divider'] = d
+            else:
+                sec['final_divider'] = None
+
+        # Re-order the block rows in place: prefix/info rows stay, then the
+        # adapted sections (original rows reused where possible), then any
+        # trailing template rows (e.g. the spacer row after 06004).
+        if block:
+            parent = block[0].getparent()
+            if parent is not None:
+                for s in sections:
+                    elems = []
+                    if s.get('divider') is not None:
+                        elems.append(s['divider'])
+                    elems.extend(el for _, el in s['seq'])
+                    for el in elems:
+                        if el.getparent() is parent:
+                            parent.remove(el)
+                for el in tail:
+                    if el.getparent() is parent:
+                        parent.remove(el)
+
+                anchor = prefix[-1] if prefix else None
+                if anchor is not None:
+                    def _place(el):
+                        nonlocal anchor
+                        anchor.addnext(el)
+                        anchor = el
+                    for sec in out_sections:
+                        if sec.get('final_divider') is not None:
+                            _place(sec['final_divider'])
+                        for _, el in sec['seq']:
+                            _place(el)
+                    for el in tail:
+                        _place(el)
+        sections = out_sections
+
+    # ---- fill ranks from the section's own quota + append new branches ----
+    cells = rows = 0
+    sec_infos = []
+
+    for sec in sections:
+        q = sec['q']
+        for htr in sec['header_rows']:
+            _ensure_shared_header(htr, hdr_off, mi)
+
+        cur_bname = None
+        cur_bd = None
+        cur_is_u = False
+        proto_m = proto_f = None
+        first_non_u = None
+        last_data = None
+        matched_here = set()
+
+        for kind, tr in sec['seq']:
+            if kind != 'D':
+                continue
+            tcs = tr.findall(qn('w:tc'))
+            texts = [_tc_text(tc) for tc in tcs]
+            raw = texts[hdr_off].strip() if hdr_off < len(texts) else ''
+            gcell = texts[hdr_off + 1].strip().lower() if hdr_off + 1 < len(texts) else ''
+            if 'female' in gcell or gcell == 'f':
+                g = 'F'
+            elif 'male' in gcell or gcell == 'm':
+                g = 'M'
+            else:
+                g = 'M' if raw else 'F'
+
+            if raw:
+                cur_is_u = bool(re.search(r'\(\s*u\s*\)', raw, re.I))
+                if cur_is_u:
+                    cur_bname, cur_bd = None, None
+                else:
+                    cur_bname = _best_branch(_strip_intake(raw), branches)
+                    cur_bd = branches.get(cur_bname) if cur_bname else None
+                    if cur_bname:
+                        matched_here.add(cur_bname)
+
+            # Prototype rows for appending missing branches (never U rows).
+            if not cur_is_u:
+                if _is_vmerge_cont(tcs[hdr_off]):
+                    if proto_f is None:
+                        proto_f = tr
+                elif raw and (g == 'M' or womens):
+                    if proto_m is None:
+                        proto_m = tr
+                if raw and first_non_u is None:
+                    first_non_u = tr
+
+            cells += _fill_block_row(tcs, hdr_off, g, cur_bd, q,
+                                     shared_cat, mi, blank=cur_is_u)
+            rows += 1
+            last_data = tr
+
+        if proto_m is None:
+            proto_m = first_non_u
+        sec_infos.append({
+            'q': q, 'proto_m': proto_m, 'proto_f': proto_f,
+            'last_data': last_data, 'matched': matched_here,
+        })
+
+    # Fill each section independently: a branch present in the HU rows is not
+    # automatically present in the OHU/STATE rows, so every section must cover
+    # every branch the UI would render in that quota.
+    for si in sec_infos:
+        if si['last_data'] is None or si['last_data'].getparent() is None:
+            continue
+        q = si['q']
+        for bname, bd in branches.items():
+            if bname in si['matched']:
+                continue
+            plan = _branch_row_genders(bd, q, womens, mi)
+            if not plan:
+                continue
+            pm = si['proto_m'] if si['proto_m'] is not None else si['last_data']
+            if womens or plan == 'F':
+                r = copy.deepcopy(pm)
+                tcs = r.findall(qn('w:tc'))
+                if len(tcs) > hdr_off:
+                    _set_tc_text(tcs[hdr_off], bname)
+                cells += _fill_block_row(tcs, hdr_off, 'F', bd, q,
+                                         shared_cat, mi)
+                si['last_data'].addnext(r)
+                si['last_data'] = r
+                rows += 1
+            elif plan == 'M':
+                r = copy.deepcopy(pm)
+                tcs = r.findall(qn('w:tc'))
+                if len(tcs) > hdr_off:
+                    _set_tc_text(tcs[hdr_off], bname)
+                cells += _fill_block_row(tcs, hdr_off, 'M', bd, q,
+                                         shared_cat, mi)
+                si['last_data'].addnext(r)
+                si['last_data'] = r
+                rows += 1
+            else:  # 'MF': male row + vertically-merged female row
                 r_m = copy.deepcopy(pm)
                 tcs_m = r_m.findall(qn('w:tc'))
-                if len(tcs_m) > off:
-                    _set_tc_text(tcs_m[off], bname)
-                    cells += _fill_block_row(tcs_m, off, 'F' if womens else 'M', bd, q, shared_cat, mi)
-                    srec['last_tr'].addnext(r_m)
-                    srec['last_tr'] = r_m
-                    rows += 1
-                    added = True
-                if not womens and srec['proto_f'] is not None:
-                    r_f = copy.deepcopy(srec['proto_f'])
+                if len(tcs_m) > hdr_off:
+                    _set_tc_text(tcs_m[hdr_off], bname)
+                cells += _fill_block_row(tcs_m, hdr_off, 'M', bd, q,
+                                         shared_cat, mi)
+                si['last_data'].addnext(r_m)
+                anchor = r_m
+                if si['proto_f'] is not None:
+                    r_f = copy.deepcopy(si['proto_f'])
                     tcs_f = r_f.findall(qn('w:tc'))
-                    if len(tcs_f) > off:
-                        _set_tc_text(tcs_f[off], '')
-                        cells += _fill_block_row(tcs_f, off, 'F', bd, q, shared_cat, mi)
-                        srec['last_tr'].addnext(r_f)
-                        srec['last_tr'] = r_f
-                        rows += 1
-                        added = True
-            if added:
-                matched_branches.add(bname)
+                    if len(tcs_f) > hdr_off:
+                        _set_tc_text(tcs_f[hdr_off], '')
+                    cells += _fill_block_row(tcs_f, hdr_off, 'F', bd, q,
+                                             shared_cat, mi)
+                    anchor.addnext(r_f)
+                    anchor = r_f
+                    rows += 1
+                si['last_data'] = anchor
+                rows += 1
+            si['matched'].add(bname)
 
-    missing = [b for b in branches if b not in matched_branches]
+    placed = set()
+    for si in sec_infos:
+        placed |= si['matched']
+    missing = [b for b in branches if b not in placed]
     return cells, rows, missing
 
 
@@ -1894,14 +2241,19 @@ def _mark_repeat_header(tbl_el):
 
 
 def _is_womens_college(cd):
-    """True only when the college has female data but no male data at all."""
+    """True only when the college has female data but no male data at all.
+
+    Only the regular categories count: EWS / TFWS / AI (JEE) are one value
+    per branch and the source sheet files them under the Male bucket even for
+    women-only institutes, so they must not be read as "male students exist".
+    """
     branches = cd.get('branches', {}) or {}
     has_f = False
     for bd in branches.values():
         for g in ('M', 'F'):
             for q in ('HU', 'OHU', 'STATE'):
                 d = bd.get(f"{q}_{g}") or {}
-                if any(_rank_val(v) for v in d.values()):
+                if any(_rank_val(d.get(c)) for c in REGULAR_CATS):
                     if g == 'M':
                         return False
                     has_f = True
@@ -1918,18 +2270,15 @@ def _gen_row(proto, label, gender):
     return r
 
 
-def _gen_sections(cd):
-    secs = []
-    if cd.get('has_hu'):
-        secs.append(('HU', 'Home University'))
-    if cd.get('has_ohu'):
-        secs.append(('OHU', 'Other than Home University'))
-    if cd.get('has_state') or not secs:
-        secs.append(('STATE', 'State Quota'))
-    return secs
+_QUOTA_TITLES = {'HU': 'Home University', 'OHU': 'Other than Home University',
+                 'STATE': 'State Quota'}
 
 
-def build_generated_table(proto_el, hu_div, ohu_div, cd, mi):
+def _gen_sections(cd, mode='ALL'):
+    return [(q, _QUOTA_TITLES[q]) for q in _effective_quotas(cd, mode)]
+
+
+def build_generated_table(proto_el, hu_div, ohu_div, cd, mi, mode='ALL'):
     """Clone a clean template CET table and rebuild it for a college that has no
     block in the template, using that college's own branches (JoSAA technique:
     clone existing rows only, never restyle)."""
@@ -1942,22 +2291,27 @@ def build_generated_table(proto_el, hu_div, ohu_div, cd, mi):
         return None
     header_tr = trs[hidx]
     data_trs = trs[hidx + 1:]
+    hdr_tcs = header_tr.findall(qn('w:tc'))
+    hdr_off = _header_offset(hdr_tcs, [_tc_text(tc) for tc in hdr_tcs])
+    if hdr_off is None:
+        hdr_off = 0
     proto_m = proto_f = None
     for r in data_trs:
         tcs = r.findall(qn('w:tc'))
-        if not tcs:
+        if len(tcs) < hdr_off + 3:
             continue
-        if _is_vmerge_cont(tcs[0]):
+        if _is_vmerge_cont(tcs[hdr_off]):
             if proto_f is None:
                 proto_f = r
         elif proto_m is None:
             proto_m = r
     if proto_m is None:
-        proto_m = data_trs[0] if data_trs else None
-    if proto_f is None:
-        proto_f = proto_m
+        proto_m = next((r for r in data_trs
+                        if len(r.findall(qn('w:tc'))) >= hdr_off + 3), None)
     if proto_m is None:
         return None
+    if proto_f is None:
+        proto_f = proto_m
     for r in data_trs:
         el.remove(r)
 
@@ -1965,37 +2319,83 @@ def build_generated_table(proto_el, hu_div, ohu_div, cd, mi):
     if not branches:
         return None
     womens = _is_womens_college(cd)
-    secs = _gen_sections(cd)
-    show_div = not (len(secs) == 1 and secs[0][0] == 'STATE')
+    shared_cat = 'MI' if mi else 'EWS'
+    secs = _gen_sections(cd, mode)
+    show_div = bool(secs) and not (len(secs) == 1 and secs[0][0] == 'STATE')
 
     el.remove(header_tr)
+    if not secs:
+        # No quota table for this mode (the UI shows an empty notice): keep the
+        # college info box and drop the header + every data row.
+        all_trs = el.findall(qn('w:tr'))
+        _set_college_identity(el, len(all_trs), cd)
+        _blank_unknown_info(el, None)
+        mode_lbl = {'HU': 'HU', 'OHU': 'OHU', 'STATE': 'State',
+                    'HU_OHU': 'HU+OHU'}.get(str(mode or '').upper(), '')
+        text = (f"Available Cut-off : No {mode_lbl} Quota" if mode_lbl
+                else "Available Cut-off : Not Available")
+        for tr in all_trs:
+            for tc in tr.findall(qn('w:tc')):
+                if _tc_text(tc).strip().lower().startswith('available'):
+                    _set_tc_text(tc, text)
+        return el
+
     anchor = trs[hidx - 1] if hidx > 0 else None
     for q, label in secs:
-        if show_div and hu_div is not None and ohu_div is not None:
-            div = copy.deepcopy(hu_div if q == 'HU' else ohu_div)
+        if show_div and (hu_div is not None or ohu_div is not None):
+            if q == 'HU':
+                src_div = hu_div if hu_div is not None else ohu_div
+            elif q == 'OHU':
+                src_div = ohu_div if ohu_div is not None else hu_div
+            else:
+                src_div = ohu_div if ohu_div is not None else hu_div
+            div = copy.deepcopy(src_div)
             dtcs = div.findall(qn('w:tc'))
             if dtcs:
                 _set_tc_text(dtcs[0], label)
             anchor = _append_after(el, anchor, div)
-        anchor = _append_after(el, anchor, copy.deepcopy(header_tr))
-        for bname in branches:
-            anchor = _append_after(
-                el, anchor, _gen_row(proto_m, bname, 'Female' if womens else 'Male'))
-            if not womens:
-                anchor = _append_after(el, anchor, _gen_row(proto_f, '', 'Female'))
+        hdr = copy.deepcopy(header_tr)
+        _ensure_shared_header(hdr, hdr_off, mi)
+        anchor = _append_after(el, anchor, hdr)
+        for bname, bd in branches.items():
+            plan = _branch_row_genders(bd, q, womens, mi)
+            if not plan:
+                continue
+            if plan in ('M', 'MF'):
+                rm = copy.deepcopy(proto_m)
+                tcs = rm.findall(qn('w:tc'))
+                if len(tcs) > hdr_off:
+                    _set_tc_text(tcs[hdr_off], bname)
+                _fill_block_row(tcs, hdr_off, 'M', bd, q, shared_cat, mi)
+                anchor = _append_after(el, anchor, rm)
+                if plan == 'MF':
+                    rf = copy.deepcopy(proto_f)
+                    tcs_f = rf.findall(qn('w:tc'))
+                    if len(tcs_f) > hdr_off:
+                        _set_tc_text(tcs_f[hdr_off], '')
+                    _fill_block_row(tcs_f, hdr_off, 'F', bd, q, shared_cat, mi)
+                    anchor = _append_after(el, anchor, rf)
+            else:
+                rf = copy.deepcopy(proto_m)
+                tcs_f = rf.findall(qn('w:tc'))
+                if len(tcs_f) > hdr_off:
+                    _set_tc_text(tcs_f[hdr_off], bname)
+                _fill_block_row(tcs_f, hdr_off, 'F', bd, q, shared_cat, mi)
+                anchor = _append_after(el, anchor, rf)
 
     new_trs = el.findall(qn('w:tr'))
     new_hidx = _find_cet_header(new_trs)
     _set_college_identity(el, new_hidx if new_hidx is not None else len(new_trs), cd)
     _blank_unknown_info(el, new_hidx)
-    lbl = ('HU+OHU' if (cd.get('has_hu') and cd.get('has_ohu'))
-           else 'HU' if cd.get('has_hu')
-           else 'OHU' if cd.get('has_ohu') else 'State')
+    q_labels = [q for q, _ in secs]
+    if len(q_labels) == 1:
+        lbl = 'State' if q_labels[0] == 'STATE' else q_labels[0]
+    else:
+        lbl = '+'.join('State' if q == 'STATE' else q for q in q_labels)
     for tr in new_trs[:(new_hidx or 0)]:
         for tc in tr.findall(qn('w:tc')):
             if _tc_text(tc).strip().lower().startswith('available'):
                 _set_tc_text(tc, f"Available Cut-off : {lbl} Quota")
-    _update_block(new_trs, cd, mi)
     return el
 
 
@@ -2195,7 +2595,7 @@ def build_template_book(template_path, college_data_list, mode="ALL",
 
     matched_ids = set()
     kept_els = []
-    sr_no = 0
+    last_serial = 0
     total = len(cet_tables)
     for ti, tbl in enumerate(cet_tables):
         if progress_cb:
@@ -2231,15 +2631,23 @@ def build_template_book(template_path, college_data_list, mode="ALL",
             mi = _is_mi_college(cd)
             if mi:
                 report["mi_tables"] += 1
-            sr_no += 1
-            c, r, missing = _update_block(block, cd, mi)
+            # Keep the template's own serial number, header rows, branch labels
+            # and info box exactly as-is; only ranks/branches/sections update.
+            c, r, missing = _update_block(block, cd, mi, hu_div, ohu_div, mode)
+            for tr in block:
+                for tc in tr.findall(qn('w:tc')):
+                    m_ser = re.fullmatch(r'(\d+)\s*\.', _tc_text(tc).strip())
+                    if m_ser:
+                        last_serial = int(m_ser.group(1))
+                        break
+                else:
+                    continue
+                break
             report["cells"] += c
             report["rows"] += r
             report["blocks"] += 1
             report["missing_branches"].extend(
                 f"{name}: {b}" for b in missing)
-            _update_block_meta(block, cd)
-            _renumber_block(block, sr_no)
 
         if not any_kept:
             # no selected college in this table (it only held intro links or
@@ -2269,13 +2677,14 @@ def build_template_book(template_path, college_data_list, mode="ALL",
             continue
         try:
             gen = build_generated_table(proto_el, hu_div, ohu_div, cd,
-                                        _is_mi_college(cd))
+                                        _is_mi_college(cd), mode)
         except Exception:
             gen = None
         if gen is None:
             continue
-        sr_no += 1
-        _renumber_block(gen.findall(qn('w:tr')), sr_no)
+        # Generated tables have no template serial to preserve; number them
+        # after the last template table instead of renumbering anything in it.
+        _renumber_block(gen.findall(qn('w:tr')), last_serial + generated + 1)
         if gen_anchor is not None and gen_anchor.getparent() is not None:
             gen_anchor.addnext(gen)
         elif cet_anchor is not None:
