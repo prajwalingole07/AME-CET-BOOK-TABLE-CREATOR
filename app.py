@@ -1,5 +1,6 @@
 import os
 import io
+import re
 import json
 import tempfile
 import traceback
@@ -9,9 +10,11 @@ from flask import (Flask, render_template, request, jsonify, send_from_directory
 from cutoff_engine import (scan_colleges_from_excel, parse_college_data,
                            generate_word_document, build_college_docx,
                            build_book_docx, build_template_book, fast_precache_all,
-                           DEFAULT_COLLEGE_DIRECTORY)
+                           get_template_college_codes, get_template_branch_layout,
+                           apply_template_branch_layout, DEFAULT_COLLEGE_DIRECTORY)
 
 app = Flask(__name__, static_folder='static', template_folder='templates')
+app.json.sort_keys = False
 app.secret_key = os.environ.get('SECRET_KEY', 'ame-cutoff-book-maker-2027-secret')
 
 # ---------- Login credentials ----------
@@ -29,6 +32,25 @@ DEFAULT_BOOK_TEMPLATE = r"C:\Users\prajw\Downloads\ENGINNERING FINAL BOOK sachin
 BUNDLED_BOOK_TEMPLATE = os.path.join(DATA_DIR, "ENGINNERING FINAL BOOK sachin sir.docx")
 CONFIG_FILE = os.path.join(BASE_DIR, 'config.json')
 CACHE_FILE = os.path.join(BASE_DIR, 'cache.json')
+BOOK_CACHE_DIR = os.path.join(DATA_DIR, 'book_cache')
+_TEMPLATE_CODES_CACHE = {}
+_TEMPLATE_LAYOUT_CACHE = {}
+_BOOK_MEM_CACHE = {}
+_SCAN_MEM_CACHE = {}
+
+
+def _get_cached_template_layout():
+    tpl = resolve_template_path()
+    if not tpl:
+        return None
+    sig = _file_sig(tpl)
+    hit = _TEMPLATE_LAYOUT_CACHE.get(tpl)
+    if hit and hit[0] == sig:
+        return hit[1]
+    layout = get_template_branch_layout(tpl)
+    _TEMPLATE_LAYOUT_CACHE.clear()
+    _TEMPLATE_LAYOUT_CACHE[tpl] = (sig, layout)
+    return layout
 
 EXCEL_EXTS = ('.xlsx', '.xlsm', '.xls')
 
@@ -293,19 +315,60 @@ def api_scan_excel():
         return jsonify({'status': 'error', 'message': f'File not found: {excel_path}'}), 400
 
     try:
-        colleges, total_rows = scan_colleges_from_excel(excel_path, ai_path)
+        scan_key = (excel_path, _file_sig(excel_path), ai_path, _file_sig(ai_path))
+        if scan_key in _SCAN_MEM_CACHE:
+            return jsonify(_SCAN_MEM_CACHE[scan_key])
+
         cache = load_cache()
-
+        prefix = f"{os.path.basename(str(excel_path))}||"
+        colleges = []
+        seen_codes = set()
         cached_count = 0
-        ai_count = 0
-        for c in colleges:
-            if c.get('has_ai'): ai_count += 1
-            query = c.get('code') or c.get('name')
-            ck = make_cache_key(excel_path, ai_path, query, 'ALL')
-            if ck in cache and cache_entry_is_valid(cache[ck], excel_path, ai_path):
-                cached_count += 1
+        for k, v in cache.items():
+            if not k.startswith(prefix) or not k.endswith("_ALL"):
+                continue
+            if not cache_entry_is_valid(v, excel_path, ai_path):
+                continue
+            d = v.get('data') or {}
+            c_code = str(d.get('college_code') or '').strip()
+            c_name = str(d.get('college_name') or '').strip()
+            dedup = c_code or c_name
+            if not dedup or dedup in seen_codes:
+                continue
+            seen_codes.add(dedup)
+            cached_count += 1
+            branches = d.get('branches') or {}
+            web_meta = d.get('web_meta') or {}
+            colleges.append({
+                'code': c_code,
+                'name': c_name or f"Institute {c_code}",
+                'city': web_meta.get('city', '') or '',
+                'branches_count': len(branches),
+                'display': d.get('full_name') or (f"{c_code} - {c_name}" if c_code and c_name else (c_name or c_code)),
+                'has_hu': bool(d.get('has_hu')),
+                'has_ohu': bool(d.get('has_ohu')),
+                'has_state': bool(d.get('has_state')),
+                'has_ews': bool(d.get('has_ews')),
+                'has_tfws': bool(d.get('has_tfws')),
+                'has_ai': bool(d.get('has_ai')),
+            })
 
-        return jsonify({
+        total_rows = 0
+        if colleges:
+            colleges.sort(key=lambda x: (x['code'] or '99999', x['name']))
+            ai_count = sum(1 for c in colleges if c.get('has_ai'))
+        else:
+            colleges, total_rows = scan_colleges_from_excel(excel_path, ai_path)
+            cached_count = 0
+            ai_count = 0
+            for c in colleges:
+                if c.get('has_ai'): ai_count += 1
+                query = c.get('code') or c.get('name')
+                ck = make_cache_key(excel_path, ai_path, query, 'ALL')
+                if ck in cache and cache_entry_is_valid(cache[ck], excel_path, ai_path):
+                    cached_count += 1
+
+        payload = {
             'status': 'success',
             'excel_path': excel_path,
             'ai_excel_path': ai_path,
@@ -315,7 +378,10 @@ def api_scan_excel():
             'total_colleges': len(colleges),
             'cached_count': cached_count,
             'colleges': colleges
-        })
+        }
+        _SCAN_MEM_CACHE.clear()
+        _SCAN_MEM_CACHE[scan_key] = payload
+        return jsonify(payload)
     except Exception as e:
         return jsonify({'status': 'error', 'message': str(e), 'trace': traceback.format_exc()}), 500
 
@@ -336,9 +402,10 @@ def api_get_college_data():
         direct_key = make_cache_key(excel_path, ai_path, college_query, mode)
         entry = cache.get(direct_key)
         if entry and cache_entry_is_valid(entry, excel_path, ai_path):
+            view_data = apply_template_branch_layout(entry.get('data'), _get_cached_template_layout())
             return jsonify({
                 'status': 'success',
-                'data': entry.get('data'),
+                'data': view_data,
                 'is_cached': True
             })
 
@@ -348,9 +415,10 @@ def api_get_college_data():
             continue
         if f"_{college_query}_" in k or k.endswith(f"_{college_query}"):
             if cache_entry_is_valid(v, excel_path, ai_path):
+                view_data = apply_template_branch_layout(v.get('data'), _get_cached_template_layout())
                 return jsonify({
                     'status': 'success',
-                    'data': v.get('data'),
+                    'data': view_data,
                     'is_cached': True
                 })
 
@@ -364,9 +432,10 @@ def api_get_college_data():
             'data': parsed_data
         }
         save_cache(cache)
+        view_data = apply_template_branch_layout(parsed_data, _get_cached_template_layout())
         return jsonify({
             'status': 'success',
-            'data': parsed_data,
+            'data': view_data,
             'is_cached': False
         })
     except Exception as e:
@@ -537,14 +606,32 @@ def api_download_docx():
 @app.route('/api/download-book')
 @login_required
 def api_download_book():
-    """Build ONE combined Word book for all selected colleges using CURRENT
-    data from the Excel (same layout as the single-college download).  The
-    selected colleges arrive as a comma-separated ?codes= list."""
+    """Build ONE combined Word book for selected colleges (or only the colleges
+    present in the Word template when template_only=1) using CURRENT data from
+    the Excel."""
     mode = request.args.get('mode', 'ALL').strip().upper()
-    raw = request.args.get('codes', '') or ''
-    selected = [c.strip() for c in raw.split(',') if c.strip()]
-    if not selected:
-        return jsonify({'status': 'error', 'message': 'No colleges selected'}), 400
+    template_only = request.args.get('template_only', '').strip().lower() in ('1', 'true', 'yes')
+    template_path = resolve_template_path()
+
+    if template_only:
+        if not template_path:
+            return jsonify({'status': 'error', 'message': 'Word book template not found'}), 400
+        tpl_sig = _file_sig(template_path)
+        cached_codes = _TEMPLATE_CODES_CACHE.get(template_path)
+        if cached_codes and cached_codes[0] == tpl_sig:
+            selected = cached_codes[1]
+        else:
+            selected = get_template_college_codes(template_path)
+            _TEMPLATE_CODES_CACHE[template_path] = (tpl_sig, selected)
+        if not selected:
+            return jsonify({'status': 'error', 'message': 'No college tables found in the Word template'}), 400
+        book_title = 'CET_Cutoff_Book_Tables_Only'
+    else:
+        raw = request.args.get('codes', '') or ''
+        selected = [c.strip() for c in raw.split(',') if c.strip()]
+        if not selected:
+            return jsonify({'status': 'error', 'message': 'No colleges selected'}), 400
+        book_title = 'CET_Cutoff_Book'
 
     cfg = load_config()
     excel_path = cfg.get('saved_path', DEFAULT_EXCEL_PATH)
@@ -552,6 +639,85 @@ def api_download_book():
 
     if not os.path.exists(excel_path):
         return jsonify({'status': 'error', 'message': f'Excel file not found at: {excel_path}'}), 400
+
+    def _portable_sig(p):
+        if not p or not os.path.exists(p):
+            return None
+        try:
+            return [os.path.basename(str(p)), int(os.path.getsize(p))]
+        except OSError:
+            return None
+
+    mem_key = None
+    disk_docx = disk_meta = portable_sig = None
+    if template_only:
+        portable_sig = [
+            _portable_sig(template_path),
+            _portable_sig(excel_path),
+            _portable_sig(ai_path),
+            mode,
+        ]
+        mem_key = (
+            template_path, _file_sig(template_path),
+            excel_path, _file_sig(excel_path),
+            ai_path, _file_sig(ai_path),
+            mode,
+        )
+        hit = _BOOK_MEM_CACHE.get(mem_key)
+        if hit is not None:
+            blob, filename, built_count, report_json = hit
+            resp = send_file(io.BytesIO(blob), as_attachment=True, download_name=filename,
+                             mimetype='application/vnd.openxmlformats-officedocument'
+                                     '.wordprocessingml.document')
+            resp.headers['X-Colleges-Built'] = str(built_count)
+            resp.headers['X-Build-Report'] = report_json
+            resp.headers['Access-Control-Expose-Headers'] = \
+                'X-Colleges-Built, X-Build-Report, Content-Disposition'
+            return resp
+
+        disk_docx = os.path.join(BOOK_CACHE_DIR, f'tables_only_{mode}.docx')
+        disk_meta = os.path.join(BOOK_CACHE_DIR, f'tables_only_{mode}.json')
+        if os.path.exists(disk_docx) and os.path.exists(disk_meta):
+            try:
+                with open(disk_meta, 'r', encoding='utf-8') as mf:
+                    meta = json.load(mf)
+                if meta.get('sig') == portable_sig:
+                    with open(disk_docx, 'rb') as df:
+                        blob = df.read()
+                    filename = meta.get('filename') or f'{book_title}.docx'
+                    built_count = int(meta.get('built_count') or 0)
+                    report_json = json.dumps(meta.get('report') or {}, ensure_ascii=True)
+                    _BOOK_MEM_CACHE[mem_key] = (blob, filename, built_count, report_json)
+                    resp = send_file(io.BytesIO(blob), as_attachment=True, download_name=filename,
+                                     mimetype='application/vnd.openxmlformats-officedocument'
+                                             '.wordprocessingml.document')
+                    resp.headers['X-Colleges-Built'] = str(built_count)
+                    resp.headers['X-Build-Report'] = report_json
+                    resp.headers['Access-Control-Expose-Headers'] = \
+                        'X-Colleges-Built, X-Build-Report, Content-Disposition'
+                    return resp
+            except Exception as e:
+                print(f"disk book cache read skipped: {e}")
+
+    def _index_college(mapping, entry, extra_key=None):
+        for kk in (extra_key, entry.get('college_code'), entry.get('college_name'), entry.get('full_name')):
+            if not kk:
+                continue
+            s = str(kk).strip()
+            mapping.setdefault(s.lower(), entry)
+            digits = re.sub(r'\D', '', s)
+            if digits and s.isdigit():
+                mapping.setdefault(str(int(digits)), entry)
+
+    def _lookup_college(mapping, code):
+        key = str(code).strip()
+        d = mapping.get(key.lower())
+        if d is not None:
+            return d
+        digits = re.sub(r'\D', '', key)
+        if digits and key.isdigit():
+            return mapping.get(str(int(digits)))
+        return None
 
     # FAST PATH: serve straight from the in-memory cache (no Excel read at all).
     # The cache is what every table on screen is drawn from, so the book matches
@@ -568,13 +734,11 @@ def api_download_book():
         d = v.get('data')
         if not d:
             continue
-        for kk in (d.get('college_code'), d.get('college_name'), d.get('full_name')):
-            if kk:
-                by_key.setdefault(str(kk).strip().lower(), d)
+        _index_college(by_key, d)
 
     ordered, seen_ids, missing = [], set(), []
     for code in selected:
-        d = by_key.get(code.lower())
+        d = _lookup_college(by_key, code)
         if d is not None:
             if id(d) not in seen_ids:
                 seen_ids.add(id(d))
@@ -593,9 +757,7 @@ def api_download_book():
 
         lookup = {}
         for key, entry in colleges.items():
-            for kk in (key, entry.get('college_code'), entry.get('college_name'), entry.get('full_name')):
-                if kk:
-                    lookup.setdefault(str(kk).strip().lower(), entry)
+            _index_college(lookup, entry, extra_key=key)
 
         stamps = sig_dict(excel_path, ai_path)
         for key, parsed_data in colleges.items():
@@ -610,7 +772,7 @@ def api_download_book():
             print(f"book cache save skipped: {e}")
 
         for code in missing:
-            entry = lookup.get(code.lower())
+            entry = _lookup_college(lookup, code)
             if entry is not None and id(entry) not in seen_ids:
                 seen_ids.add(id(entry))
                 ordered.append(entry)
@@ -619,17 +781,16 @@ def api_download_book():
         return jsonify({'status': 'error',
                         'message': 'None of the selected colleges matched the Excel data'}), 400
 
-    template_path = resolve_template_path()
     report = {}
     try:
         if template_path:
             # Template shell (cover / intro / index / styling) + fresh CET tables
             blob, filename = build_template_book(
                 template_path, ordered, mode=mode, logo_path=LOGO_PATH,
-                book_title='CET_Cutoff_Book', report_out=report)
+                book_title=book_title, report_out=report)
         else:
             blob, filename = build_book_docx(ordered, mode=mode, logo_path=LOGO_PATH,
-                                             book_title='CET_Cutoff_Book')
+                                             book_title=book_title)
     except Exception as e:
         return jsonify({'status': 'error',
                         'message': f'Word build failed: {e}',
@@ -639,11 +800,7 @@ def api_download_book():
     # repaginates every table, which is what made big books crawl. The static
     # python-docx layout already matches the page width.
 
-    resp = send_file(io.BytesIO(blob), as_attachment=True, download_name=filename,
-                     mimetype='application/vnd.openxmlformats-officedocument'
-                             '.wordprocessingml.document')
-    resp.headers['X-Colleges-Built'] = str(len(ordered))
-    resp.headers['X-Build-Report'] = json.dumps({
+    report_obj = {
         'selected': report.get('selected', len(ordered)),
         'rebuilt': report.get('blocks', 0),
         'generated': report.get('generated_tables', 0),
@@ -651,7 +808,30 @@ def api_download_book():
         'cells': report.get('cells', 0),
         'missing_branches': report.get('missing_branches', []),
         'skipped_selected': report.get('skipped_selected', []),
-    }, ensure_ascii=False)
+    }
+    report_json = json.dumps(report_obj, ensure_ascii=True)
+    if mem_key is not None:
+        _BOOK_MEM_CACHE.clear()
+        _BOOK_MEM_CACHE[mem_key] = (blob, filename, len(ordered), report_json)
+        try:
+            os.makedirs(BOOK_CACHE_DIR, exist_ok=True)
+            with open(disk_docx, 'wb') as df:
+                df.write(blob)
+            with open(disk_meta, 'w', encoding='utf-8') as mf:
+                json.dump({
+                    'sig': portable_sig,
+                    'filename': filename,
+                    'built_count': len(ordered),
+                    'report': report_obj,
+                }, mf, ensure_ascii=True)
+        except Exception as e:
+            print(f"disk book cache write skipped: {e}")
+
+    resp = send_file(io.BytesIO(blob), as_attachment=True, download_name=filename,
+                     mimetype='application/vnd.openxmlformats-officedocument'
+                             '.wordprocessingml.document')
+    resp.headers['X-Colleges-Built'] = str(len(ordered))
+    resp.headers['X-Build-Report'] = report_json
     resp.headers['Access-Control-Expose-Headers'] = \
         'X-Colleges-Built, X-Build-Report, Content-Disposition'
     return resp

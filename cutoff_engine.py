@@ -1150,10 +1150,10 @@ def build_book_docx(college_data_list, mode="ALL", logo_path=None, book_title="C
 def _is_cet_college_table(tbl):
     """True when a table carries a CET info block ('College Code & Name:')."""
     try:
-        for row in tbl.rows:
-            for c in row.cells:
-                if 'College Code' in c.text:
-                    return True
+        for tc in tbl._tbl.iter(qn('w:tc')):
+            txt = ''.join(x.text or '' for x in tc.iter(qn('w:t')))
+            if 'College Code' in txt:
+                return True
     except Exception:
         pass
     return False
@@ -1635,8 +1635,61 @@ def _shared_rank(bd, quota, gender, cat):
     return None
 
 
+def _fill_block_row(tcs, off, g, bd, cur_q, shared_cat, mi, blank=False):
+    """Fill gender + category + shared rank cells for one data row."""
+    cells = 0
+    if not (_is_vmerge_cont(tcs[off + 1]) or _is_hmerge_cont(tcs[off + 1])):
+        _set_tc_text(tcs[off + 1], 'Male' if g == 'M' else 'Female')
+
+    for i, cat in enumerate(CANON_BASE):
+        ci = off + 2 + i
+        if ci >= len(tcs):
+            break
+        if _is_vmerge_cont(tcs[ci]) or _is_hmerge_cont(tcs[ci]):
+            continue
+        if blank:
+            _set_tc_text(tcs[ci], '')
+        else:
+            v = _rank_val((bd.get(f"{cur_q}_{g}") or {}).get(cat)) if bd else None
+            _set_tc_text(tcs[ci], v or MISSING)
+        cells += 1
+    for n_off, cat in ((off + 11, shared_cat), (off + 12, 'TFWS'),
+                       (off + 13, 'AI (JEE)')):
+        if n_off >= len(tcs):
+            continue
+        if _is_vmerge_cont(tcs[n_off]) or _is_hmerge_cont(tcs[n_off]):
+            continue
+        if blank:
+            _set_tc_text(tcs[n_off], '')
+        else:
+            if bd and n_off == off + 11:
+                v = (_shared_rank(bd, cur_q, g, shared_cat) or
+                     _shared_rank(bd, cur_q, g, 'EWS' if mi else 'MI'))
+            else:
+                v = _shared_rank(bd, cur_q, g, cat) if bd else None
+            _set_tc_text(tcs[n_off], v or MISSING)
+        cells += 1
+    return cells
+
+
+def _branch_has_quota_data(bd, q):
+    if not bd:
+        return False
+    for g in ('M', 'F'):
+        d = bd.get(f"{q}_{g}") or {}
+        if any(_rank_val(v) for v in d.values()):
+            return True
+    for k in ('EWS', 'MI', 'TFWS', 'AI (JEE)'):
+        if _rank_val(bd.get(k)):
+            return True
+        if isinstance(bd.get(k), dict) and any(_rank_val(v) for v in bd[k].values()):
+            return True
+    return False
+
+
 def _update_block(block, cd, mi):
-    """Replace the header + rank cells of one college block (in place)."""
+    """Replace the header + rank cells of one college block (in place), and
+    append rows for any new branches present in current Excel data."""
     branches = cd.get('branches', {}) or {}
     canon = _canon_header(mi)
     shared_cat = 'MI' if mi else 'EWS'
@@ -1645,11 +1698,13 @@ def _update_block(block, cd, mi):
     cur_q = cur_q[0] if isinstance(cur_q, list) else cur_q
 
     cur_branch = None
+    cur_branch_is_u = False
     seen_header = False
     header_tr = None
     hdr_off = 0
     cells = rows = 0
     matched_branches = set()
+    sec_info = {}
     for tr in block:
         tcs = tr.findall(qn('w:tc'))
         if not tcs:
@@ -1703,39 +1758,67 @@ def _update_block(block, cd, mi):
         else:
             g = 'M' if texts[off].strip() else 'F'
         if texts[off].strip():
-            cur_branch = _strip_intake(texts[off])
-        bname = _best_branch(cur_branch, branches) if cur_branch else None
-        if bname:
-            matched_branches.add(bname)
-        bd = branches.get(bname) if bname else None
+            raw_branch_txt = texts[off].strip()
+            cur_branch_is_u = bool(re.search(r'\(\s*u\s*\)', raw_branch_txt, re.I))
+            cur_branch = _strip_intake(raw_branch_txt)
+            no_num_label = re.sub(r'\s*\(\s*\d+\s*\)', '', raw_branch_txt).strip()
+            if no_num_label and no_num_label != raw_branch_txt:
+                _set_tc_text(tcs[off], no_num_label)
+        if cur_branch_is_u:
+            bname = None
+            bd = None
+        else:
+            bname = _best_branch(cur_branch, branches) if cur_branch else None
+            if bname:
+                matched_branches.add(bname)
+            bd = branches.get(bname) if bname else None
 
-        if not (_is_vmerge_cont(tcs[off + 1]) or _is_hmerge_cont(tcs[off + 1])):
-            _set_tc_text(tcs[off + 1], 'Male' if g == 'M' else 'Female')
+        srec = sec_info.setdefault(cur_q, {'last_tr': tr, 'proto_m': None, 'proto_f': None, 'off': off})
+        srec['last_tr'] = tr
+        if srec['proto_m'] is None and not _is_vmerge_cont(tcs[off]):
+            srec['proto_m'] = tr
+        elif g == 'F' and srec['proto_f'] is None and _is_vmerge_cont(tcs[off]):
+            srec['proto_f'] = tr
 
-        for i, cat in enumerate(CANON_BASE):
-            ci = off + 2 + i
-            if ci >= len(tcs):
-                break
-            if _is_vmerge_cont(tcs[ci]) or _is_hmerge_cont(tcs[ci]):
-                continue
-            v = _rank_val((bd.get(f"{cur_q}_{g}") or {}).get(cat)) if bd else None
-            _set_tc_text(tcs[ci], v or MISSING)
-            cells += 1
-        for n_off, cat in ((off + 11, shared_cat), (off + 12, 'TFWS'),
-                           (off + 13, 'AI (JEE)')):
-            if n_off >= len(tcs):
-                continue
-            if _is_vmerge_cont(tcs[n_off]) or _is_hmerge_cont(tcs[n_off]):
-                continue
-            if bd and n_off == off + 11:
-                # minority seat may be stored as MI or (in some Excel years) EWS
-                v = (_shared_rank(bd, cur_q, g, shared_cat) or
-                     _shared_rank(bd, cur_q, g, 'EWS' if mi else 'MI'))
-            else:
-                v = _shared_rank(bd, cur_q, g, cat) if bd else None
-            _set_tc_text(tcs[n_off], v or MISSING)
-            cells += 1
+        cells += _fill_block_row(tcs, off, g, bd, cur_q, shared_cat, mi, blank=cur_branch_is_u)
         rows += 1
+
+    # Add rows for any new branches from current Excel data missing in template
+    womens = _is_womens_college(cd)
+    new_branches = [b for b in branches if b not in matched_branches]
+    if new_branches and sec_info:
+        multi_sec = len(sec_info) > 1
+        for bname in new_branches:
+            bd = branches.get(bname)
+            added = False
+            for q, srec in sec_info.items():
+                if multi_sec and not _branch_has_quota_data(bd, q):
+                    continue
+                pm = srec['proto_m'] if srec['proto_m'] is not None else srec['proto_f']
+                if pm is None or srec['last_tr'].getparent() is None:
+                    continue
+                off = srec['off']
+                r_m = copy.deepcopy(pm)
+                tcs_m = r_m.findall(qn('w:tc'))
+                if len(tcs_m) > off:
+                    _set_tc_text(tcs_m[off], bname)
+                    cells += _fill_block_row(tcs_m, off, 'F' if womens else 'M', bd, q, shared_cat, mi)
+                    srec['last_tr'].addnext(r_m)
+                    srec['last_tr'] = r_m
+                    rows += 1
+                    added = True
+                if not womens and srec['proto_f'] is not None:
+                    r_f = copy.deepcopy(srec['proto_f'])
+                    tcs_f = r_f.findall(qn('w:tc'))
+                    if len(tcs_f) > off:
+                        _set_tc_text(tcs_f[off], '')
+                        cells += _fill_block_row(tcs_f, off, 'F', bd, q, shared_cat, mi)
+                        srec['last_tr'].addnext(r_f)
+                        srec['last_tr'] = r_f
+                        rows += 1
+                        added = True
+            if added:
+                matched_branches.add(bname)
 
     missing = [b for b in branches if b not in matched_branches]
     return cells, rows, missing
@@ -1745,12 +1828,12 @@ def _update_block_meta(block, cd):
     wm = cd.get('web_meta', {}) or {}
     uni = cd.get('university') or wm.get('university') or ""
     st = cd.get('status') or wm.get('status') or ""
-    if not (uni or st):
-        return
     for tr in block:
         for tc in tr.findall(qn('w:tc')):
             t = _tc_text(tc)
-            if uni and t.startswith('University'):
+            if t.strip().lower().startswith('total seats'):
+                _set_tc_text(tc, "Total Seats:")
+            elif uni and t.startswith('University'):
                 _set_tc_text(tc, f"University:  {uni}")
             elif st and t.startswith('Status'):
                 _set_tc_text(tc, f"Status: {st}")
@@ -1916,6 +1999,124 @@ def build_generated_table(proto_el, hu_div, ohu_div, cd, mi):
     return el
 
 
+def get_template_branch_layout(template_path):
+    """Return {numeric_code: [(quota, raw_branch_label, is_u), ...]} from the Word template."""
+    doc = Document(template_path)
+    layout = {}
+    for tbl in doc.tables:
+        if not _is_cet_college_table(tbl):
+            continue
+        trs = tbl._tbl.findall(qn('w:tr'))
+        starts = [i for i, tr in enumerate(trs) if _block_info_row(tr)]
+        for j, s in enumerate(starts):
+            e = starts[j + 1] if j + 1 < len(starts) else len(trs)
+            block = trs[s:e]
+            code, _ = _extract_college_from_block(block)
+            d = re.sub(r'\D', '', code or '')
+            if not d:
+                continue
+            cnum = int(d)
+            info = " ".join(_tc_text(tc) for tr in block for tc in tr.findall(qn('w:tc')))
+            cur_q = _quota_from_template(info)
+            cur_q = cur_q[0] if isinstance(cur_q, list) else cur_q
+            seen_header = False
+            hdr_off = 0
+            entries = []
+            seen_entries = set()
+            for tr in block:
+                tcs = tr.findall(qn('w:tc'))
+                if not tcs:
+                    continue
+                texts = [_tc_text(tc) for tc in tcs]
+                hi = None
+                for i in range(len(tcs) - 1):
+                    if (texts[i].strip().lower().startswith('branch') and
+                            'gender' in texts[i + 1].strip().lower()):
+                        hi = i
+                        break
+                if hi is not None:
+                    hdr_off = hi
+                    seen_header = True
+                    continue
+                if not seen_header:
+                    continue
+                off = hdr_off
+                low = " ".join(t.strip().lower() for t in texts)
+                if len(tcs) <= off + 3 and ('home university' in low or 'state' in low):
+                    if 'other' in low:
+                        cur_q = 'OHU'
+                    elif 'home university' in low:
+                        cur_q = 'HU'
+                    else:
+                        cur_q = 'STATE'
+                    continue
+                if len(tcs) < off + 3:
+                    continue
+                raw_b = texts[off].strip()
+                if not raw_b:
+                    continue
+                is_u = bool(re.search(r'\(\s*u\s*\)', raw_b, re.I))
+                ek = (cur_q, raw_b.lower())
+                if ek not in seen_entries:
+                    seen_entries.add(ek)
+                    entries.append((cur_q, raw_b, is_u))
+            if entries and cnum not in layout:
+                layout[cnum] = entries
+    return layout
+
+
+def apply_template_branch_layout(parsed_data, layout):
+    """Return a copy of parsed_data with branches ordered like the Word template,
+    including blank (U) unaided rows and appending any new current-year branches."""
+    if not parsed_data or not layout:
+        return parsed_data
+    d = re.sub(r'\D', '', str(parsed_data.get('college_code') or ''))
+    if not d:
+        return parsed_data
+    entries = layout.get(int(d))
+    if not entries:
+        return parsed_data
+    branches = parsed_data.get('branches') or {}
+    ordered = {}
+    matched = set()
+    for cur_q, raw_b, is_u in entries:
+        if is_u:
+            ordered[raw_b] = {'_is_blank': True, '_quotas': [cur_q]}
+        else:
+            bname = _best_branch(_strip_intake(raw_b), branches)
+            if bname and bname not in ordered:
+                ordered[bname] = branches[bname]
+                matched.add(bname)
+    for bname, bdata in branches.items():
+        if bname not in matched and bname not in ordered:
+            ordered[bname] = {**bdata, '_is_new': True}
+    return {**parsed_data, 'branches': ordered}
+
+
+def get_template_college_codes(template_path):
+    """Return deduplicated college codes (or names) present in the Word template."""
+    doc = Document(template_path)
+    seen = set()
+    codes = []
+    for tbl in doc.tables:
+        if not _is_cet_college_table(tbl):
+            continue
+        trs = tbl._tbl.findall(qn('w:tr'))
+        starts = [i for i, tr in enumerate(trs) if _block_info_row(tr)]
+        for j, s in enumerate(starts):
+            e = starts[j + 1] if j + 1 < len(starts) else len(trs)
+            code, name = _extract_college_from_block(trs[s:e])
+            key = (code or name or '').strip()
+            if not key:
+                continue
+            norm = re.sub(r'\D', '', code or '')
+            dedup_key = str(int(norm)) if norm else key.lower()
+            if dedup_key not in seen:
+                seen.add(dedup_key)
+                codes.append(key)
+    return codes
+
+
 def build_template_book(template_path, college_data_list, mode="ALL",
                         logo_path=None, book_title="CET_Cutoff_Book",
                         progress_cb=None, report_out=None):
@@ -1964,8 +2165,10 @@ def build_template_book(template_path, college_data_list, mode="ALL",
     for tbl in doc.tables:
         if _is_cet_college_table(tbl):
             cet_tables.append(tbl)
-        elif len(tbl.columns) >= 20:
-            josaa_els.append(tbl._tbl)
+        else:
+            grid = tbl._tbl.tblGrid
+            if grid is not None and len(grid.findall(qn('w:gridCol'))) >= 20:
+                josaa_els.append(tbl._tbl)
 
     # Blueprint for colleges that have no block in the template: a clean
     # single-college CET table (info box + header + a male/female row pair) plus

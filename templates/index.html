@@ -455,6 +455,27 @@
             color: var(--text);
         }
 
+        @keyframes newBlink {
+            0%, 100% { opacity: 1; transform: scale(1); background-position: 0% 50%; }
+            50% { opacity: 0.35; transform: scale(0.96); background-position: 100% 50%; }
+        }
+        .new-branch-badge {
+            display: inline-block;
+            margin-left: 6px;
+            font-size: 10px;
+            font-weight: 900;
+            letter-spacing: 0.08em;
+            background: linear-gradient(90deg, #a855f7, #ec4899, #ef4444, #f97316, #facc15, #22c55e, #06b6d4, #a855f7);
+            background-size: 200% 200%;
+            -webkit-background-clip: text;
+            background-clip: text;
+            color: transparent;
+            -webkit-text-fill-color: transparent;
+            filter: drop-shadow(0 0 7px rgba(236, 72, 153, 0.65)) drop-shadow(0 0 12px rgba(34, 197, 94, 0.35));
+            animation: newBlink 1s ease-in-out infinite;
+            vertical-align: middle;
+        }
+
         /* ═══════════════ BOOK CONTAINER ═══════════════ */
         .book-area {
             flex: 1;
@@ -1082,6 +1103,9 @@
                         <button class="mode-tab" onclick="setMode('HU_OHU')">HU+OHU</button>
                     </div>
                     <!-- Action buttons -->
+                    <button id="btnBuildTablesOnly" onclick="buildTablesOnlyBook()" class="btn btn-docx" title="Build Word book (tables only) with current cutoffs for only the colleges in the Word template and download">
+                        <i class="fa-solid fa-table-list"></i> Build Tables Only
+                    </button>
                     <button id="btnBuildBook" onclick="openCollegeModal()" class="btn btn-build" title="Build a Word book with the CURRENT data for the selected colleges">
                         <i class="fa-solid fa-file-word"></i> Build Book with Current Data (<span id="btnSelCount">0</span>)
                     </button>
@@ -1660,16 +1684,25 @@
             let rowIdx = 0;
 
             for (const [bName, bData] of Object.entries(branches)) {
+                if (bData && bData._is_blank) {
+                    const qs = bData._quotas || [];
+                    if (!qs.length || qs.includes(modeKey)) {
+                        rowsHtml += renderDataRow(bName, 'Male', {}, rowIdx++, { rowspanShared: true, blank: true });
+                        rowsHtml += renderDataRow('', 'Female', {}, rowIdx++, { skipShared: true, blank: true });
+                    }
+                    continue;
+                }
                 const m = bData[mk] || {}, f = bData[fk] || {};
                 const hasM = CAT_COLS.some(c => m[c] && m[c] !== '-----');
                 const hasF = CAT_COLS.some(c => f[c] && f[c] !== '-----');
                 const pair = hasM && hasF;
+                const isNew = !!bData._is_new;
 
                 if (hasM) {
-                    rowsHtml += renderDataRow(bName, 'Male', m, rowIdx++, { rowspanShared: pair });
+                    rowsHtml += renderDataRow(bName, 'Male', m, rowIdx++, { rowspanShared: pair, isNew });
                 }
                 if (hasF) {
-                    rowsHtml += renderDataRow(hasM ? '' : bName, 'Female', f, rowIdx++, { skipShared: pair });
+                    rowsHtml += renderDataRow(hasM ? '' : bName, 'Female', f, rowIdx++, { skipShared: pair, isNew: !hasM && isNew });
                 }
             }
 
@@ -1711,12 +1744,14 @@
             const genderClass = isMale ? 'gender-male' : 'gender-female';
             const skipShared = !!opts.skipShared;
             const rowspanShared = !!opts.rowspanShared;
+            const isBlank = !!opts.blank;
 
             let cells = CAT_COLS.map(c => {
                 const shared = SHARED_COLS.has(c);
                 if (shared && skipShared) return '';   // merged into the row above
                 const rs = (shared && rowspanShared) ? ' rowspan="2"' : '';
                 const sharedCls = shared ? ' cell-shared' : '';
+                if (isBlank) return `<td class="cell-empty${sharedCls}"${rs}></td>`;
                 const val = data[c];
                 if (!val || val === '-----') return `<td class="cell-empty${sharedCls}"${rs}>—</td>`;
                 const extra = c === 'EWS' ? ' cell-ews'
@@ -1730,9 +1765,13 @@
                 return `<td class="${extra}${sharedCls}"${rs}>${esc(val)}</td>`;
             }).join('');
 
+            const branchHtml = (branchName && opts.isNew)
+                ? `${esc(branchName)} <span class="new-branch-badge">NEW</span>`
+                : esc(branchName);
+
             return `
                 <tr>
-                    <td>${esc(branchName)}</td>
+                    <td>${branchHtml}</td>
                     <td class="${genderClass}">${gender}</td>
                     ${cells}
                 </tr>
@@ -1928,34 +1967,25 @@
             box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }
 
-        async function confirmCollegeModal() {
-            const keys = Array.from(MODAL_SELECTED);
-            if (!keys.length) {
-                alert('Please select at least one college.');
-                return;
-            }
+        async function downloadBookFromUrl(url, opts) {
             const reportBox = document.getElementById('buildReport');
             if (reportBox) reportBox.classList.remove('show');
-            const btn = document.getElementById('modalBuildBtn');
+            const btn = opts.buttonEl;
             const orig = btn.innerHTML;
             btn.disabled = true;
-            btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Building ${keys.length} colleges...`;
+            btn.innerHTML = opts.busyHtml;
 
-            // Show the same progress card JoSAA uses, driven while the book builds
             const card = document.getElementById('progressCard');
             const titleEl = document.getElementById('progressTitle');
             const prevTitle = titleEl.textContent;
-            titleEl.textContent = 'Building the full CET book...';
+            titleEl.textContent = opts.progressTitle;
             card.classList.add('show');
             card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-            closeCollegeModal();
-            updateProgress(10, `Reading current data for ${keys.length} colleges...`);
-            const t1 = setTimeout(() => updateProgress(45, `Building Word tables for ${keys.length} colleges...`), 450);
-            const t2 = setTimeout(() => updateProgress(80, 'Assembling the combined book...'), 1400);
+            updateProgress(10, opts.initialStatus);
+            const t1 = setTimeout(() => updateProgress(45, opts.buildingStatus), 450);
+            const t2 = setTimeout(() => updateProgress(80, opts.assemblingStatus), 1400);
 
             try {
-                const url = `/api/download-book?codes=${encodeURIComponent(keys.join(','))}` +
-                            `&mode=${encodeURIComponent(activeMode)}`;
                 const res = await fetch(url);
                 if (!res.ok) {
                     let msg = 'Build failed (' + res.status + ')';
@@ -1966,13 +1996,14 @@
                 const mStar = /filename\*=UTF-8''([^;]+)/i.exec(cd);
                 const mPlain = /filename="?([^";]+)"?/i.exec(cd);
                 let fname = mStar ? decodeURIComponent(mStar[1]) : (mPlain ? mPlain[1] : '');
+                const builtCount = parseInt(res.headers.get('X-Colleges-Built') || '0', 10) || opts.fallbackCount || 0;
                 const blob = await res.blob();
                 clearTimeout(t1); clearTimeout(t2);
-                updateProgress(100, `Book ready — ${keys.length} colleges.`);
-                renderBuildReport(res.headers.get('X-Build-Report'), keys.length);
+                updateProgress(100, `Book ready — ${builtCount} colleges.`);
+                renderBuildReport(res.headers.get('X-Build-Report'), builtCount);
                 const a = document.createElement('a');
                 a.href = URL.createObjectURL(blob);
-                a.download = fname || 'CET_Cutoff_Book.docx';
+                a.download = fname || opts.defaultFilename;
                 document.body.appendChild(a); a.click(); a.remove();
                 setTimeout(() => URL.revokeObjectURL(a.href), 5000);
                 setTimeout(() => card.classList.remove('show'), 1600);
@@ -1986,6 +2017,43 @@
                 btn.disabled = false;
                 btn.innerHTML = orig;
             }
+        }
+
+        async function buildTablesOnlyBook() {
+            const btn = document.getElementById('btnBuildTablesOnly');
+            const url = `/api/download-book?template_only=1&mode=${encodeURIComponent(activeMode)}`;
+            await downloadBookFromUrl(url, {
+                buttonEl: btn,
+                busyHtml: '<i class="fa-solid fa-spinner fa-spin"></i> Building Tables...',
+                progressTitle: 'Building CET tables-only book...',
+                initialStatus: 'Reading template colleges & current cutoff data...',
+                buildingStatus: 'Updating Word tables with current cutoffs...',
+                assemblingStatus: 'Preparing Word file download...',
+                defaultFilename: 'CET_Cutoff_Book_Tables_Only.docx',
+                fallbackCount: 0,
+            });
+        }
+
+        async function confirmCollegeModal() {
+            const keys = Array.from(MODAL_SELECTED);
+            if (!keys.length) {
+                alert('Please select at least one college.');
+                return;
+            }
+            closeCollegeModal();
+            const btn = document.getElementById('modalBuildBtn');
+            const url = `/api/download-book?codes=${encodeURIComponent(keys.join(','))}` +
+                        `&mode=${encodeURIComponent(activeMode)}`;
+            await downloadBookFromUrl(url, {
+                buttonEl: btn,
+                busyHtml: `<i class="fa-solid fa-spinner fa-spin"></i> Building ${keys.length} colleges...`,
+                progressTitle: 'Building the full CET book...',
+                initialStatus: `Reading current data for ${keys.length} colleges...`,
+                buildingStatus: `Building Word tables for ${keys.length} colleges...`,
+                assemblingStatus: 'Assembling the combined book...',
+                defaultFilename: 'CET_Cutoff_Book.docx',
+                fallbackCount: keys.length,
+            });
         }
     </script>
 </body>
