@@ -1016,12 +1016,12 @@ def create_rank_table(doc, title, branches, mode, womens=False, mi=False):
             has_m = True
 
         if has_m:
-            row = [b_name, "Male"] + [m_data.get(c, "-----") for c in CAT_ORDER]
+            row = [_clean_branch_label(b_name), "Male"] + [m_data.get(c, "-----") for c in CAT_ORDER]
             for pos, v in zip(shared_pos, shared_vals):
                 row[2 + pos] = v
             data_rows.append(row)
         if has_f:
-            branch_label = "" if has_m else b_name
+            branch_label = "" if has_m else _clean_branch_label(b_name)
             row = [branch_label, "Female"] + [f_data.get(c, "-----") for c in CAT_ORDER]
             if has_m:
                 # EWS / MI / TFWS / AI (JEE) are one value per branch -> shown once
@@ -1468,7 +1468,7 @@ def _write_cet_row(tcs, label, gender, mdata, fdata):
     """Fill one cloned data row (label / gender / category ranks)."""
     if len(tcs) < 3:
         return 0
-    _set_tc_text(tcs[0], label)
+    _set_tc_text(tcs[0], _clean_branch_label(label) if label else label)
     _set_tc_text(tcs[1], 'Male' if gender == 'M' else 'Female')
     n = 0
     for i, cat in enumerate(CAT_ORDER):
@@ -1612,6 +1612,21 @@ def _is_mi_college(cd):
 
 def _strip_intake(label):
     return re.sub(r'\s*\(\s*\d+\s*\)\s*$', '', str(label or '')).strip()
+
+
+_SEAT_PERIOD_RE = re.compile(r'\s*\[\s*\d+(?:\s*/\s*\d+)?\s*\]\s*$')
+
+
+def _clean_branch_label(label):
+    """Branch name only: drop the trailing seat/period or intake number.
+
+    'Bio Technology [39/4]'      -> 'Bio Technology'
+    'Civil Engineering (150)'    -> 'Civil Engineering'
+    'AI & ML (U)(60)'            -> 'AI & ML (U)'
+    """
+    s = _SEAT_PERIOD_RE.sub('', str(label or ''))
+    s = re.sub(r'\s*\(\s*\d+\s*\)\s*$', '', s)
+    return s.strip()
 
 
 def _rank_val(v):
@@ -1912,9 +1927,8 @@ def _update_block(block, cd, mi, hu_div=None, ohu_div=None, mode='ALL'):
     Column headers, branch labels, serial numbers, info-box metadata, row
     styling and split/merged cells are kept verbatim.  Only rank cells are
     replaced, missing data branches are appended (cloned from that block's own
-    rows), and the block's quota sections are adapted to the same quota tables
-    the app UI shows (e.g. adding HU, or converting a stale HU+OHU block to the
-    actual State-only table).
+    rows), and the book's quota sections are kept - a quota table the current
+    data has but the book lacks is added, never the other way round.
     """
     branches = cd.get('branches', {}) or {}
     shared_cat = 'MI' if mi else 'EWS'
@@ -1938,25 +1952,55 @@ def _update_block(block, cd, mi, hu_div=None, ohu_div=None, mode='ALL'):
                         parent.remove(el)
         return 0, 0, []
 
-    cur_qs = [s['q'] for s in sections]
+    mkey = str(mode or 'ALL').upper()
 
-    # ---- adapt quota sections only when they differ from the UI tables ----
-    if eff_qs and eff_qs != cur_qs:
+    def _mode_allows(q):
+        if mkey in ('', 'ALL'):
+            return True
+        if mkey in ('HU_OHU', '4'):
+            return q in ('HU', 'OHU')
+        return q == mkey
+
+    # ---- keep the book's quota sections, add any the current data has ----
+    allowed = [s for s in sections if _mode_allows(s['q'])]
+    by_q = {}
+    for s in allowed:
+        by_q.setdefault(s['q'], []).append(s)
+    target_qs = [q for q in ('HU', 'OHU', 'STATE')
+                 if q in by_q or q in eff_qs]
+
+    need = (len(allowed) != len(sections) or
+            [s['q'] for s in allowed] != target_qs)
+
+    if need and not target_qs:
+        # This mode has no table for the college (the UI shows an empty
+        # notice): keep only the info box rows, drop every table section.
+        parent = block[0].getparent() if block else None
+        if parent is not None:
+            for sec in sections:
+                elems = ([sec['divider']] if sec['divider'] is not None else []) + \
+                        [el for _, el in sec['seq']]
+                for el in elems:
+                    if el.getparent() is parent:
+                        parent.remove(el)
+        return 0, 0, []
+
+    if need:
         out_sections = []
-        by_q = {}
-        for s in sections:
-            by_q.setdefault(s['q'], []).append(s)
-        base = next((s for s in sections if s['q'] in eff_qs),
-                    sections[0] if sections else None)
-        for q in eff_qs:
+        base = max(allowed, key=lambda s: len(s['data_rows']),
+                   default=None)
+        if base is None:
+            base = max(sections, key=lambda s: len(s['data_rows']),
+                       default=None)
+        for q in target_qs:
             if by_q.get(q):
-                src = by_q[q].pop(0)
-                out_sections.append({
-                    'q': q, 'divider': src['divider'],
-                    'header_rows': src['header_rows'],
-                    'data_rows': src['data_rows'],
-                    'seq': src['seq'], 'orig': True,
-                })
+                for src in by_q[q]:
+                    out_sections.append({
+                        'q': q, 'divider': src['divider'],
+                        'header_rows': src['header_rows'],
+                        'data_rows': src['data_rows'],
+                        'seq': src['seq'], 'orig': True,
+                    })
             elif base is not None:
                 new_seq, new_headers, new_data = [], [], []
                 for kind, el in base['seq']:
@@ -2076,10 +2120,13 @@ def _update_block(block, cd, mi, hu_div=None, ohu_div=None, mode='ALL'):
 
             if raw:
                 cur_is_u = bool(re.search(r'\(\s*u\s*\)', raw, re.I))
+                disp = _clean_branch_label(raw)
+                if disp != raw:
+                    _set_tc_text(tcs[hdr_off], disp)
                 if cur_is_u:
                     cur_bname, cur_bd = None, None
                 else:
-                    cur_bname = _best_branch(_strip_intake(raw), branches)
+                    cur_bname = _best_branch(disp, branches)
                     cur_bd = branches.get(cur_bname) if cur_bname else None
                     if cur_bname:
                         matched_here.add(cur_bname)
@@ -2121,11 +2168,12 @@ def _update_block(block, cd, mi, hu_div=None, ohu_div=None, mode='ALL'):
             if not plan:
                 continue
             pm = si['proto_m'] if si['proto_m'] is not None else si['last_data']
+            disp = _clean_branch_label(bname)
             if womens or plan == 'F':
                 r = copy.deepcopy(pm)
                 tcs = r.findall(qn('w:tc'))
                 if len(tcs) > hdr_off:
-                    _set_tc_text(tcs[hdr_off], bname)
+                    _set_tc_text(tcs[hdr_off], disp)
                 cells += _fill_block_row(tcs, hdr_off, 'F', bd, q,
                                          shared_cat, mi)
                 si['last_data'].addnext(r)
@@ -2135,7 +2183,7 @@ def _update_block(block, cd, mi, hu_div=None, ohu_div=None, mode='ALL'):
                 r = copy.deepcopy(pm)
                 tcs = r.findall(qn('w:tc'))
                 if len(tcs) > hdr_off:
-                    _set_tc_text(tcs[hdr_off], bname)
+                    _set_tc_text(tcs[hdr_off], disp)
                 cells += _fill_block_row(tcs, hdr_off, 'M', bd, q,
                                          shared_cat, mi)
                 si['last_data'].addnext(r)
@@ -2145,7 +2193,7 @@ def _update_block(block, cd, mi, hu_div=None, ohu_div=None, mode='ALL'):
                 r_m = copy.deepcopy(pm)
                 tcs_m = r_m.findall(qn('w:tc'))
                 if len(tcs_m) > hdr_off:
-                    _set_tc_text(tcs_m[hdr_off], bname)
+                    _set_tc_text(tcs_m[hdr_off], disp)
                 cells += _fill_block_row(tcs_m, hdr_off, 'M', bd, q,
                                          shared_cat, mi)
                 si['last_data'].addnext(r_m)
@@ -2361,11 +2409,12 @@ def build_generated_table(proto_el, hu_div, ohu_div, cd, mi, mode='ALL'):
             plan = _branch_row_genders(bd, q, womens, mi)
             if not plan:
                 continue
+            disp = _clean_branch_label(bname)
             if plan in ('M', 'MF'):
                 rm = copy.deepcopy(proto_m)
                 tcs = rm.findall(qn('w:tc'))
                 if len(tcs) > hdr_off:
-                    _set_tc_text(tcs[hdr_off], bname)
+                    _set_tc_text(tcs[hdr_off], disp)
                 _fill_block_row(tcs, hdr_off, 'M', bd, q, shared_cat, mi)
                 anchor = _append_after(el, anchor, rm)
                 if plan == 'MF':
@@ -2379,7 +2428,7 @@ def build_generated_table(proto_el, hu_div, ohu_div, cd, mi, mode='ALL'):
                 rf = copy.deepcopy(proto_m)
                 tcs_f = rf.findall(qn('w:tc'))
                 if len(tcs_f) > hdr_off:
-                    _set_tc_text(tcs_f[hdr_off], bname)
+                    _set_tc_text(tcs_f[hdr_off], disp)
                 _fill_block_row(tcs_f, hdr_off, 'F', bd, q, shared_cat, mi)
                 anchor = _append_after(el, anchor, rf)
 
